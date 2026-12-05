@@ -25,7 +25,8 @@ TO_SNAPSHOT='
 		  - (if .s == null then 0
 		     else ((.h | tonumber) * 60 + (.m | tonumber)) * (if .s == "-" then -60 else 60 end) end)
 		| round;
-	# A window without a reset time has not started, which is only credible while it is unused.
+	# A window without a reset time has not started, which is only credible while it is unused, and
+	# limits_merge believes it only in a snapshot whose `source` is "account".
 	def window:
 		objects | select(.utilization | type == "number")
 		| (if .resets_at != null then .resets_at | strings | epoch
@@ -36,14 +37,14 @@ TO_SNAPSHOT='
 	| .response.response | objects | select(.rate_limits_available == true) | .rate_limits | objects
 	| . as $limits
 	| [ ("five_hour", "seven_day") as $k | {key: $k, value: ($limits[$k] | window)} ] | from_entries
-	| select(length > 0) | . + {received_at: $now}'
+	| select(length > 0) | . + {received_at: $now, source: "account"}'
 
 [ "$INTERVAL" -gt 0 ] || exit 0
 mkdir -p "$1" && cd "$1" || exit 0
 
 # Sets FAILURES. The wait doubles with each failure, up to MAX_BACKOFF, and is never below INTERVAL.
 due() {
-	local last="" pause
+	local last="" now pause
 	FAILURES=""
 	[ -f "$STATE" ] && read -r last FAILURES <"$STATE"
 	last="$(number "$last" 0)"
@@ -51,7 +52,9 @@ due() {
 	pause=$((INTERVAL << (FAILURES < 10 ? FAILURES : 10)))
 	[ "$pause" -le "$MAX_BACKOFF" ] || pause=$MAX_BACKOFF
 	[ "$pause" -ge "$INTERVAL" ] || pause=$INTERVAL
-	[ $(($(date +%s) - last)) -ge "$pause" ]
+	now="$(date +%s)"
+	# An attempt dated in the future (clock set back, damaged file) says nothing about the wait.
+	[ "$last" -gt "$now" ] || [ $((now - last)) -ge "$pause" ]
 }
 
 CHILD="" TMP=""
@@ -63,7 +66,7 @@ cleanup() {
 
 # Writes claude's answer to TMP; fails when claude fails or has to be killed.
 ask_claude() {
-	local status=0
+	local status=0 beat=0
 	# Polling is off in the child, so nothing it runs can start another poll.
 	printf '%s\n' "$REQUEST" |
 		CC_STATUSLINE_USAGE_INTERVAL=0 claude -p --safe-mode --no-session-persistence \
@@ -77,6 +80,11 @@ ask_claude() {
 			sleep 1
 			kill -9 "$CHILD"
 			break
+		fi
+		# Keeps a live poll's lock from looking abandoned, however long TIMEOUT is.
+		if [ "$SECONDS" -ne "$beat" ]; then
+			touch -c "$LOCK"
+			beat=$SECONDS
 		fi
 		sleep 0.2
 	done

@@ -121,9 +121,10 @@ if the directory is unusable the statusline silently falls back to its own sessi
 Sessions only learn about usage from their own requests, so the statusline also asks the `claude` CLI
 for account usage in the background about every 60 s (`scripts/usage-poll.sh`, saved as
 `account-usage.limits.json` in the same directory). The statusline never waits for it. It causes no
-model turn, and the plugin handles no credentials. Each call takes about 2.8 s, which comes to roughly
-4.5% of one CPU core while any statusline is open; set `CC_STATUSLINE_USAGE_INTERVAL` to change the
-interval in seconds, or to `0` to turn polling off. A `claude` call is stopped after 30 s
+model turn, and the plugin handles no credentials. Each call takes about 2.8 s of wall time and 2.7 s
+of CPU time; at the 60 s interval that CPU time comes to roughly 4.5% of one CPU core while any
+statusline is open. Set `CC_STATUSLINE_USAGE_INTERVAL` to change the interval in seconds, or to `0`
+to turn polling off. A `claude` call is stopped after 30 s
 (`CC_STATUSLINE_USAGE_TIMEOUT`). Failures back off up to 15 minutes, and the meters fall back to the
 sessions' own readings. The request is not a documented Claude Code interface; it was verified on
 Claude Code 2.1.337.

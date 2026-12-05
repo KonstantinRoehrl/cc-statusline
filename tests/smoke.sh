@@ -849,6 +849,37 @@ case_poll_unused_window_supersedes_older_readings() {
 	assert_empty_stderr "unused window"
 }
 
+case_poll_unused_window_keeps_same_second_readings() {
+	local t at
+	t=$(now)
+	stub_usage 0 null 34 "$(iso "$((t + 86400))")"
+	run_polling_sl "$(payload)"
+	wait_for_poll
+	at="$(snapshot_field account-usage .received_at)"
+	write_stamped_snapshot sess-other "$at" 1 26 "$((t + 3600))"
+	run_sl "$(payload)"
+	assert_contains "a reading from the same second is kept" "$(plain_line 2)" " 26%"
+	assert_empty_stderr "same second as an unused window"
+}
+
+case_limits_unused_shape_is_believed_from_the_poll_only() {
+	local t reset
+	t=$(now)
+	reset=$((t + 3600))
+	write_stamped_snapshot account-usage $((t - 600)) 0 12 "$reset"
+	run_sl "$(limits_payload 0 null)"
+	assert_contains "payload of that shape hides nothing" "$(plain_line 2)" " 12%"
+	assert_empty_stderr "unused shape in the payload"
+	write_stamped_snapshot sess-other $((t - 10)) 1 0 null
+	run_sl "$(payload)"
+	assert_contains "session snapshot of that shape hides nothing" "$(plain_line 2)" " 12%"
+	assert_empty_stderr "unused shape in a session snapshot"
+	rm "$CACHE/account-usage.limits.json"
+	run_sl "$(limits_payload 0 null)"
+	assert_contains "alone it is no data" "$(plain_line 2)" "n/a"
+	assert_aligned "unused shape alone"
+}
+
 case_poll_converts_timezone_offsets() {
 	local expected
 	expected="$(jq -n '"2099-12-05T13:00:00Z" | fromdateiso8601')"
@@ -968,6 +999,35 @@ case_poll_lock() {
 	run_polling_sl "$(payload)"
 	wait_for_poll
 	assert_eq "a stale lock expires" 1 "$(calls)"
+}
+
+case_poll_long_running_keeps_its_lock() {
+	local _
+	stub_claude "cat >/dev/null; for _ in \$(seq 1 200); do [ -f '$CASE_DIR/release' ] && break; sleep 0.1; done"
+	POLL_TIMEOUT=600 run_polling_sl "$(payload)"
+	for _ in $(seq 1 50); do
+		[ -f "$CASE_DIR/calls" ] && break
+		sleep 0.1
+	done
+	age_snapshot "$CACHE/.usage-poll.lock" 600 # as if the poll had been running that long
+	for _ in $(seq 1 30); do
+		[ -z "$(find "$CACHE/.usage-poll.lock" -prune -mmin +2)" ] && break
+		sleep 0.1
+	done
+	rm "$CACHE/.usage-poll.state" # and the interval had passed
+	POLL_TIMEOUT=600 run_polling_sl "$(payload)"
+	sleep 1
+	assert_eq "no second poll beside a live one" 1 "$(calls)"
+	: >"$CASE_DIR/release"
+	wait_for_poll
+}
+
+case_poll_future_attempt_is_due() {
+	printf '%s 3\n' "$(($(now) + 86400))" >"$CACHE/.usage-poll.state"
+	stub_usage 12 "$(iso "$(($(now) + 3600))")" 34 "$(iso "$(($(now) + 86400))")"
+	run_polling_sl "$(payload)"
+	wait_for_poll
+	assert_eq "an attempt dated in the future does not stop polling" 0 "$(failure_count)"
 }
 
 case_poll_can_be_turned_off() {

@@ -80,31 +80,31 @@ limits_prune() {
 }
 
 # Refreshes the account usage snapshot for a later run; this one does not wait. The poll gets its own
-# process group, so that Claude Code cancelling a statusline run does not kill it.
+# process group, so that Claude Code cancelling a statusline run does not kill it. The group's redirect
+# is needed too: under `set -m` the forked child can complain about setpgid before its own applies.
 limits_poll() {
-     set -m
-     "$LIB_DIR/usage-poll.sh" "$CACHE_DIR" </dev/null >/dev/null 2>&1 &
-     set +m
+     { set -m; "$LIB_DIR/usage-poll.sh" "$CACHE_DIR" </dev/null >/dev/null 2>&1 & set +m; } 2>/dev/null
 }
 
 # Merge all snapshots plus this payload; prints "<state> <pct> <resets_at>" for five_hour, then for
 # seven_day. State is `ok`; `lapsed` (snapshots exist but no window is running: 0 %, reset time
 # unknown); or `absent` (no data anywhere). Sources disagree on a window's reset time by some
-# seconds. An unused window has none yet, and voids every reading not received after it. `awk 1`
-# terminates every file with a newline so a truncated file cannot swallow its neighbour's line;
-# unparsable lines are skipped.
+# seconds. An unused window has none yet; that shape counts only from the account poll, where it
+# voids every reading received before it. `awk 1` terminates every file with a newline so a
+# truncated file cannot swallow its neighbour's line; unparsable lines are skipped.
 limits_merge() {
      awk 1 "$CACHE_DIR"/*.limits.json 2>/dev/null |
           jq -nRr --argjson now "$NOW" --argjson at "$PAYLOAD_RECEIVED_AT" --arg cur "$JSON" '
-               def entries($k): [ .[] | ((.received_at | numbers) // 0) as $at | .[$k]? | select(type == "object")
+               def entries($k): [ .[] | ((.received_at | numbers) // 0) as $at | (.source == "account") as $polled
+                    | .[$k]? | select(type == "object")
                     | select((.used_percentage | type) == "number"
-                         and ((.resets_at | type) == "number" or (.used_percentage == 0 and .resets_at == null)))
+                         and ((.resets_at | type) == "number" or ($polled and .used_percentage == 0 and .resets_at == null)))
                     | {p: (.used_percentage | floor), r: (.resets_at | if . == null then . else floor end), at: $at} ];
                def merged($k):
                     entries($k) as $all
                     | if ($all | length) == 0 then "absent 0 0"
                       else ([ $all[] | select(.r == null) | .at ] | max) as $unused
-                           | ($all | map(select(.r != null and .r > $now and ($unused == null or .at > $unused)))) as $live
+                           | ($all | map(select(.r != null and .r > $now and ($unused == null or .at >= $unused)))) as $live
                            | if ($live | length) == 0 then "lapsed 0 0"
                              else ($live | max_by(.r) | .r) as $r
                                   | "ok \($live | map(select($r - .r < 60)) | max_by([.at, .p]) | .p) \($r)"
