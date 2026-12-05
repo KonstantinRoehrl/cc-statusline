@@ -8,7 +8,8 @@ specific to this repo.
 ## What this repo is
 
 Not an application — a plugin manifest (`.claude-plugin/plugin.json` +
-`marketplace.json`) wrapping one bash script and one TypeScript mod (`hooks/register.tsx`, loaded by Claude Code from source). There is no build step
+`marketplace.json`) wrapping two bash scripts, the statusline (`scripts/statusline.sh`) and the account
+usage poll it starts in the background (`scripts/usage-poll.sh`), and one TypeScript mod (`hooks/register.tsx`, loaded by Claude Code from source). There is no build step
 and no package manager.
 
 ## Testing
@@ -16,8 +17,8 @@ and no package manager.
 No test framework; verification is the lint pair, a plain-bash smoke script, and the mod's own checks:
 
 ```
-for f in scripts/statusline.sh scripts/statusline-lib.sh tests/smoke.sh; do bash -n "$f"; done
-shellcheck -S warning scripts/statusline.sh scripts/statusline-lib.sh tests/smoke.sh
+for f in scripts/statusline.sh scripts/statusline-lib.sh scripts/usage-poll.sh tests/smoke.sh; do bash -n "$f"; done
+shellcheck -S warning scripts/statusline.sh scripts/statusline-lib.sh scripts/usage-poll.sh tests/smoke.sh
 bash tests/smoke.sh
 HOME="$(mktemp -d)" claude plugin validate .
 HOME="$(mktemp -d)" claude plugin test .
