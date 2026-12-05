@@ -934,11 +934,11 @@ case_poll_waits_for_the_interval() {
 
 case_poll_default_interval_is_a_minute() {
 	stub_claude 'cat >/dev/null'
-	printf '%s 0\n' "$(($(now) - 30))" >"$CACHE/.usage-poll.state"
+	printf '%s 0\n' "$(($(now) - 55))" >"$CACHE/.usage-poll.state"
 	POLL_INTERVAL='' run_sl "$(payload)"
 	sleep 1
-	assert_eq "default interval: not due after 30 s" 0 "$(calls)"
-	printf '%s 0\n' "$(($(now) - 61))" >"$CACHE/.usage-poll.state"
+	assert_eq "default interval: not due after 55 s" 0 "$(calls)"
+	printf '%s 0\n' "$(($(now) - 60))" >"$CACHE/.usage-poll.state"
 	POLL_INTERVAL='' run_sl "$(payload)"
 	wait_for_poll
 	assert_eq "default interval: due after a minute" 1 "$(calls)"
@@ -993,15 +993,12 @@ case_poll_is_not_waited_for() {
 }
 
 case_poll_hung_source_is_killed() {
-	local reset
-	reset="$(iso "$(($(now) + 3600))")"
-	usage_response 12 "$reset" 34 "$reset" >"$CASE_DIR/response"
-	# Answers only if it is still alive 5 s in, well past the 1 s timeout.
-	stub_claude "cat >/dev/null; for _ in \$(seq 1 50); do sleep 0.1; done; cat '$CASE_DIR/response'"
+	# Leaves a marker only if it is still alive 5 s in, well past the 1 s timeout.
+	stub_claude "cat >/dev/null; for _ in \$(seq 1 50); do sleep 0.1; done; : >'$CASE_DIR/survived'"
 	POLL_TIMEOUT=1 run_polling_sl "$(payload)"
 	wait_for_poll
 	assert_eq "hung source counts as a failure" 1 "$(failure_count)"
-	[ ! -e "$CACHE/account-usage.limits.json" ] && pass || fail "the hung source lived to answer"
+	[ ! -e "$CASE_DIR/survived" ] && pass || fail "the hung source was not killed"
 }
 
 case_poll_survives_a_cancelled_statusline_run() {
