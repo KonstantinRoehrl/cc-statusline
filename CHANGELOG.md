@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.0
+
+- feat(statusline): add background usage poll, cost estimate, session markers and cold cache state (#30)
+
 ## 1.0.2
 
 - fix(statusline): show usage resets and measure ctx against the full window (#21)
