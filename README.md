@@ -18,8 +18,9 @@ lines   +214 -58                tokens  90.8k in · 12.1k out · ~$1.42
 
 Meters are dotted bars, gradient-colored by health (green → amber → red as
 usage climbs; the cache-hit meter inverts the scale since higher is better).
-No emojis, no external services — everything is derived from the JSON
-payload Claude Code already feeds the statusline command on stdin.
+No emojis. Everything comes from the JSON payload Claude Code feeds the
+statusline command on stdin, except that the rolling and weekly meters also use
+account usage the statusline asks the `claude` CLI for (see [How it works](#how-it-works)).
 
 ## Requirements
 
@@ -107,20 +108,31 @@ Claude Code builds the rate-limit numbers from each session's own last API respo
 that is idle would show frozen usage while other sessions keep spending. To keep the rolling and weekly
 meters current, every run also saves its limits to
 `${CLAUDE_CONFIG_DIR:-~/.claude}/statusline-cache/<session-id>.limits.json` (override the directory
-with `CC_STATUSLINE_CACHE_DIR`) and shows, across all sessions, the newest window and, within it, the
+with `CC_STATUSLINE_CACHE_DIR`) and shows, across all sessions and the account usage poll below, the
+newest window (reset times less than a minute apart count as the same window) and, within it, the
 most recently received reading (readings received in the same second resolve to the higher one), so a
-usage reset shows as soon as any session receives a post-reset response. Between two busy sessions the
-meter can dip briefly when a slower request reports late. Once a window has reset and no session has
+usage reset shows as soon as any of them receives a post-reset reading. Between two busy sessions the
+meter can dip briefly when a slower request reports late. While a window has reset and nothing has
 used the new one yet, the meter shows 0% with `--:--` (`--- --:--` for the weekly meter) as reset time
 until fresh data arrives. Snapshots older than 8 days are deleted;
 if the directory is unusable the statusline silently falls back to its own session's numbers.
 `~/.claude/statusline-last-payload.json` is a debugging aid only: nothing reads it back.
 
+Sessions only learn about usage from their own requests, so the statusline also asks the `claude` CLI
+for account usage in the background about every 60 s (`scripts/usage-poll.sh`, saved as
+`account-usage.limits.json` in the same directory). The statusline never waits for it. It causes no
+model turn, and the plugin handles no credentials. Each call takes about 2.8 s, which comes to roughly
+4.5% of one CPU core while any statusline is open; set `CC_STATUSLINE_USAGE_INTERVAL` to change the
+interval in seconds, or to `0` to turn polling off. A `claude` call is stopped after 30 s
+(`CC_STATUSLINE_USAGE_TIMEOUT`). Failures back off up to 15 minutes, and the meters fall back to the
+sessions' own readings. The request is not a documented Claude Code interface; it was verified on
+Claude Code 2.1.337.
+
 ## Development
 
 ```bash
-for f in scripts/statusline.sh scripts/statusline-lib.sh tests/smoke.sh; do bash -n "$f"; done  # bash -n only parses its first file argument
-shellcheck -S warning scripts/statusline.sh scripts/statusline-lib.sh tests/smoke.sh
+for f in scripts/statusline.sh scripts/statusline-lib.sh scripts/usage-poll.sh tests/smoke.sh; do bash -n "$f"; done  # bash -n only parses its first file argument
+shellcheck -S warning scripts/statusline.sh scripts/statusline-lib.sh scripts/usage-poll.sh tests/smoke.sh
 bash tests/smoke.sh   # end-to-end cases for statusline.sh, each in a throwaway HOME and cache directory
 HOME="$(mktemp -d)" claude plugin validate .   # manifest and agent row mod checks
 HOME="$(mktemp -d)" claude plugin test .       # hooks/*.test.ts(x); needs Claude Code on PATH

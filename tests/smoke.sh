@@ -21,6 +21,9 @@ GUARD_BIN="$SANDBOX/bin"
 mkdir "$GUARD_BIN"
 printf '%s\n' '#!/bin/sh' 'for last; do :; done' '[ "$last" = /dev/null ] && exit 1' 'exec /bin/mv "$@"' >"$GUARD_BIN/mv"
 chmod +x "$GUARD_BIN/mv"
+# No case may reach the real CLI for account usage.
+printf '%s\n' '#!/bin/sh' 'exit 1' >"$GUARD_BIN/claude"
+chmod +x "$GUARD_BIN/claude"
 
 BEL=$'\a'
 
@@ -64,7 +67,7 @@ fresh_sandbox() { # per-case HOME and cache directory
 	CASE_DIR="$(mktemp -d "$SANDBOX/case.XXXXXX")"
 	HOME_DIR="$CASE_DIR/home"
 	CACHE="$CASE_DIR/cache"
-	mkdir -p "$HOME_DIR/.claude" "$CACHE"
+	mkdir -p "$HOME_DIR/.claude" "$CACHE" "$CASE_DIR/bin"
 }
 
 windows_json() { # $1 five_hour pct  $2 five_hour resets_at  [$3 seven_day pct  $4 seven_day resets_at] -> rate-limit windows
@@ -109,7 +112,8 @@ assert_stamped_since() { # $1 name  $2 file stem  $3 epoch the received_at must 
 
 run_sl() { # $1 payload -> sets OUT (stdout), ERR (stderr)
 	local err_file="$CASE_DIR/stderr"
-	OUT="$(printf '%s' "$1" | env -u CLAUDE_CONFIG_DIR PATH="$GUARD_BIN:$PATH" HOME="$HOME_DIR" CC_STATUSLINE_CACHE_DIR="$CACHE" "$SCRIPT" 2>"$err_file")"
+	OUT="$(printf '%s' "$1" | env -u CLAUDE_CONFIG_DIR PATH="$CASE_DIR/bin:$GUARD_BIN:$PATH" HOME="$HOME_DIR" CC_STATUSLINE_CACHE_DIR="$CACHE" \
+		CC_STATUSLINE_USAGE_INTERVAL="${POLL_INTERVAL:-0}" CC_STATUSLINE_USAGE_TIMEOUT="${POLL_TIMEOUT:-30}" "$SCRIPT" 2>"$err_file")"
 	ERR="$(cat "$err_file")"
 }
 
@@ -751,6 +755,226 @@ case_cold_marker_needs_evidence() {
 		assert_empty_stderr "no cold marker"
 		assert_aligned "no cold marker"
 	done
+}
+
+# --- cases: account usage poll ----------------------------------------------
+run_polling_sl() { POLL_INTERVAL=60 run_sl "$1"; }
+
+stub_claude() { # $1 shell body of a fake claude, run after it records the call; stdin holds the request
+	printf '%s\n' '#!/bin/sh' "echo call >>'$CASE_DIR/calls'" "$1" >"$CASE_DIR/bin/claude"
+	chmod +x "$CASE_DIR/bin/claude"
+}
+
+stub_usage() { # $1 five_hour pct  $2 its resets_at as JSON  $3 week pct  $4 its resets_at as JSON
+	jq -cn --argjson fp "$1" --argjson fr "$2" --argjson wp "$3" --argjson wr "$4" \
+		'{type: "control_response", response: {subtype: "success", request_id: "u1", response: {rate_limits_available: true,
+		  rate_limits: {five_hour: {utilization: $fp, resets_at: $fr}, seven_day: {utilization: $wp, resets_at: $wr}}}}}' >"$CASE_DIR/response"
+	stub_claude "cat >/dev/null; cat '$CASE_DIR/response'"
+}
+
+iso() { # $1 epoch -> JSON timestamp in the poll's format, 200 ms short of that second
+	jq -cn --argjson t "$1" '(($t - 1) | todate | rtrimstr("Z")) + ".800000+00:00"'
+}
+
+calls() { if [ -f "$CASE_DIR/calls" ]; then wc -l <"$CASE_DIR/calls" | tr -d ' '; else echo 0; fi; }
+
+wait_for_poll() { # blocks until the fake claude has been called and the poll has released its lock
+	local i
+	for i in $(seq 1 100); do
+		[ -f "$CASE_DIR/calls" ] && [ ! -d "$CACHE/.usage-poll.lock" ] && return 0
+		sleep 0.1
+	done
+	fail "poll did not run to completion"
+}
+
+failure_count() { cut -d' ' -f2 "$CACHE/.usage-poll.state" 2>/dev/null; }
+
+case_poll_result_beats_an_idle_payload() {
+	local t reset week idle
+	t=$(now)
+	reset=$((t + 3600))
+	week=$((t + 86400))
+	write_stamped_snapshot sess-base $((t - 600)) 5000 90 "$reset" 80 "$week"
+	write_stamped_snapshot account-usage $((t - 3600)) 0 99 "$reset" 99 "$week" # a stale poll result
+	stub_usage 12 "$(iso "$reset")" 34 "$(iso "$week")"
+	idle="$(api_payload 5000 90 "$reset" 80 "$week")"
+	run_polling_sl "$idle"
+	wait_for_poll
+	run_polling_sl "$idle"
+	assert_contains "rolling shows the polled usage" "$(plain_line 2)" " 12%"
+	assert_contains "weekly shows the polled usage" "$(plain_line 3)" " 34%"
+	assert_eq "poll reset time is rounded to the second" "$reset" "$(snapshot_field account-usage .five_hour.resets_at)"
+	assert_stamped_since "poll result" account-usage "$t"
+	assert_eq "second run is inside the interval" 1 "$(calls)"
+	assert_empty_stderr "poll result"
+	assert_aligned "poll result"
+}
+
+case_poll_newer_response_beats_the_poll() {
+	local t reset
+	t=$(now)
+	reset=$((t + 3600))
+	write_stamped_snapshot account-usage $((t - 60)) 0 12 "$reset"
+	run_sl "$(api_payload 6000 41 "$reset")"
+	assert_contains "a newer response wins" "$(plain_line 2)" " 41%"
+}
+
+case_poll_reset_jitter_is_the_same_window() {
+	local t reset
+	t=$(now)
+	reset=$((t + 3600))
+	write_stamped_snapshot sess-other $((t - 300)) 1 90 "$reset"
+	write_stamped_snapshot account-usage $((t - 30)) 0 12 "$((reset - 30))"
+	run_sl "$(payload)"
+	assert_contains "reset times 30 s apart are one window" "$(plain_line 2)" " 12%"
+	write_stamped_snapshot account-usage $((t - 30)) 0 12 "$((reset - 90))"
+	run_sl "$(payload)"
+	assert_contains "reset times 90 s apart are two windows" "$(plain_line 2)" " 90%"
+}
+
+case_poll_unused_window_supersedes_older_readings() {
+	local t reset week idle
+	t=$(now)
+	reset=$((t + 3600))
+	week=$((t + 86400))
+	write_stamped_snapshot sess-base $((t - 600)) 5000 90 "$reset" 80 "$week"
+	stub_usage 0 null 34 "$(iso "$week")"
+	idle="$(api_payload 5000 90 "$reset" 80 "$week")"
+	run_polling_sl "$idle"
+	wait_for_poll
+	run_polling_sl "$idle"
+	assert_contains "unused window shows 0%" "$(plain_line 2)" "  0%"
+	assert_contains "unused window has no reset time" "$(plain_line 2)" "--:--"
+	assert_contains "the other window is shown" "$(plain_line 3)" " 34%"
+	assert_empty_stderr "unused window"
+}
+
+case_poll_converts_timezone_offsets() {
+	local expected
+	expected="$(jq -n '"2099-12-05T13:00:00Z" | fromdateiso8601')"
+	stub_usage 5 '"2099-12-05T14:59:59.800081+02:00"' 6 '"2099-12-05T13:00:00Z"'
+	TZ=Europe/Vienna run_polling_sl "$(payload)"
+	wait_for_poll
+	assert_eq "offset and fraction" "$expected" "$(snapshot_field account-usage .five_hour.resets_at)"
+	assert_eq "Z without a fraction" "$expected" "$(snapshot_field account-usage .seven_day.resets_at)"
+}
+
+case_poll_invocation() {
+	local arg
+	stub_claude "cat >'$CASE_DIR/request'; pwd -P >'$CASE_DIR/cwd'; echo \"\$CC_STATUSLINE_USAGE_INTERVAL\" >'$CASE_DIR/child-interval'; echo \"\$*\" >'$CASE_DIR/args'"
+	run_polling_sl "$(payload)"
+	wait_for_poll
+	assert_contains "asks for usage" "$(cat "$CASE_DIR/request")" '"subtype":"get_usage"'
+	assert_eq "runs in the cache directory" "$(cd "$CACHE" && pwd -P)" "$(cat "$CASE_DIR/cwd")"
+	assert_eq "the child cannot poll again" 0 "$(cat "$CASE_DIR/child-interval")"
+	for arg in -p --safe-mode --no-session-persistence '--input-format stream-json' '--output-format stream-json' --verbose; do
+		assert_contains "argument $arg" "$(cat "$CASE_DIR/args")" "$arg"
+	done
+}
+
+case_poll_waits_for_the_interval() {
+	printf '%s 0\n' "$(now)" >"$CACHE/.usage-poll.state"
+	stub_usage 12 null 34 null
+	run_polling_sl "$(payload)"
+	sleep 1
+	assert_eq "recent attempt: source not called" 0 "$(calls)"
+}
+
+case_poll_success_resets_the_backoff() {
+	printf '%s 4\n' "$(($(now) - 1000))" >"$CACHE/.usage-poll.state"
+	stub_usage 12 "$(iso "$(($(now) + 3600))")" 34 "$(iso "$(($(now) + 86400))")"
+	run_polling_sl "$(payload)"
+	wait_for_poll
+	assert_eq "success resets the failure count" 0 "$(failure_count)"
+}
+
+case_poll_backs_off_after_failures() {
+	stub_claude 'exit 1'
+	printf '%s 3\n' "$(($(now) - 100))" >"$CACHE/.usage-poll.state"
+	run_polling_sl "$(payload)"
+	sleep 1
+	assert_eq "backing off: source not called" 0 "$(calls)"
+	printf '%s 9\n' "$(($(now) - 901))" >"$CACHE/.usage-poll.state"
+	run_polling_sl "$(payload)"
+	wait_for_poll
+	assert_eq "wait is capped at 15 minutes" 10 "$(failure_count)"
+}
+
+case_poll_failures_leave_the_payload() {
+	local body live
+	for body in 'exit 1' 'cat >/dev/null; echo garbage' \
+		"cat >/dev/null; echo '{\"type\":\"control_response\",\"response\":{\"response\":{\"rate_limits_available\":false}}}'"; do
+		fresh_sandbox
+		stub_claude "$body"
+		live="$(limits_payload 41 "$(($(now) + 3600))")"
+		run_polling_sl "$live"
+		wait_for_poll
+		run_polling_sl "$live"
+		assert_contains "payload stays after: $body" "$(plain_line 2)" " 41%"
+		assert_empty_stderr "failing source: $body"
+		[ ! -e "$CACHE/account-usage.limits.json" ] && pass || fail "a failed poll wrote a result: $body"
+		assert_eq "failure is counted: $body" 1 "$(failure_count)"
+	done
+}
+
+case_poll_slow_source_is_not_waited_for_and_gets_killed() {
+	local start
+	stub_claude 'exec sleep 10'
+	start=$(now)
+	POLL_TIMEOUT=2 run_polling_sl "$(payload)"
+	[ $(($(now) - start)) -lt 5 ] && pass || fail "the statusline waited for the poll"
+	wait_for_poll
+	assert_eq "hung source counts as a failure" 1 "$(failure_count)"
+}
+
+case_poll_survives_a_cancelled_statusline_run() {
+	local group i
+	stub_usage 12 "$(iso "$(($(now) + 3600))")" 34 "$(iso "$(($(now) + 86400))")"
+	stub_claude "cat >/dev/null; sleep 1; cat '$CASE_DIR/response'"
+	set -m # the run gets a process group of its own, which is what gets killed on cancellation
+	run_polling_sl "$(payload)" &
+	group=$!
+	set +m
+	wait "$group"
+	for i in $(seq 1 50); do
+		[ -f "$CASE_DIR/calls" ] && break
+		sleep 0.1
+	done
+	kill -TERM -- "-$group" 2>/dev/null
+	wait_for_poll
+	[ -e "$CACHE/account-usage.limits.json" ] && pass || fail "cancelling the statusline run killed the poll"
+}
+
+case_poll_concurrent_runs_start_one() {
+	local i shared
+	stub_claude 'cat >/dev/null; sleep 1'
+	shared="$(payload)"
+	for i in 1 2 3 4 5; do
+		(run_polling_sl "$shared") &
+	done
+	wait
+	wait_for_poll
+	sleep 1
+	assert_eq "one poll for five runs" 1 "$(calls)"
+}
+
+case_poll_lock() {
+	stub_claude 'cat >/dev/null'
+	mkdir "$CACHE/.usage-poll.lock"
+	run_polling_sl "$(payload)"
+	sleep 1
+	assert_eq "a fresh lock is respected" 0 "$(calls)"
+	age_snapshot "$CACHE/.usage-poll.lock" 600
+	run_polling_sl "$(payload)"
+	wait_for_poll
+	assert_eq "a stale lock expires" 1 "$(calls)"
+}
+
+case_poll_can_be_turned_off() {
+	stub_usage 12 null 34 null
+	run_sl "$(payload)"
+	sleep 1
+	assert_eq "interval 0 never calls the source" 0 "$(calls)"
 }
 
 # --- cases: runner ----------------------------------------------------------
