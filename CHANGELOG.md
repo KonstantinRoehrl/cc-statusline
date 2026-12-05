@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.2
+
+- fix(statusline): show usage resets and measure ctx against the full window (#21)
+
 ## 1.0.1
 
 - fix(statusline): restyle the agent panel through an AgentRow mod (#17)
