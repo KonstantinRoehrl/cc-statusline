@@ -28,7 +28,7 @@ chmod +x "$GUARD_BIN/claude"
 BEL=$'\a'
 
 # --- assertions -------------------------------------------------------------
-pass(){ PASSES=$((PASSES + 1)); }
+pass() { PASSES=$((PASSES + 1)); }
 fail() { # $1 message
 	FAILURES=$((FAILURES + 1))
 	printf 'FAIL: %s\n' "$1" >&2
@@ -112,8 +112,9 @@ assert_stamped_since() { # $1 name  $2 file stem  $3 epoch the received_at must 
 
 run_sl() { # $1 payload -> sets OUT (stdout), ERR (stderr)
 	local err_file="$CASE_DIR/stderr"
+	# Polling is off unless POLL_INTERVAL is set; set but empty leaves the script its default interval.
 	OUT="$(printf '%s' "$1" | env -u CLAUDE_CONFIG_DIR PATH="$CASE_DIR/bin:$GUARD_BIN:$PATH" HOME="$HOME_DIR" CC_STATUSLINE_CACHE_DIR="$CACHE" \
-		CC_STATUSLINE_USAGE_INTERVAL="${POLL_INTERVAL:-0}" CC_STATUSLINE_USAGE_TIMEOUT="${POLL_TIMEOUT:-30}" "$SCRIPT" 2>"$err_file")"
+		CC_STATUSLINE_USAGE_INTERVAL="${POLL_INTERVAL-0}" CC_STATUSLINE_USAGE_TIMEOUT="${POLL_TIMEOUT:-30}" "$SCRIPT" 2>"$err_file")"
 	ERR="$(cat "$err_file")"
 }
 
@@ -765,10 +766,18 @@ stub_claude() { # $1 shell body of a fake claude, run after it records the call;
 	chmod +x "$CASE_DIR/bin/claude"
 }
 
-stub_usage() { # $1 five_hour pct  $2 its resets_at as JSON  $3 week pct  $4 its resets_at as JSON
-	jq -cn --argjson fp "$1" --argjson fr "$2" --argjson wp "$3" --argjson wr "$4" \
-		'{type: "control_response", response: {subtype: "success", request_id: "u1", response: {rate_limits_available: true,
-		  rate_limits: {five_hour: {utilization: $fp, resets_at: $fr}, seven_day: {utilization: $wp, resets_at: $wr}}}}}' >"$CASE_DIR/response"
+stub_claude_held() { # a fake claude that stays silent until $CASE_DIR/release exists, for 20 s at most, then leaves $CASE_DIR/ended
+	stub_claude "cat >/dev/null; for _ in \$(seq 1 200); do [ -f '$CASE_DIR/release' ] && break; sleep 0.1; done; : >'$CASE_DIR/ended'"
+}
+
+usage_response() { # $1 five_hour pct  $2 its resets_at as JSON  $3 week pct  $4 its resets_at as JSON  [$5 rate_limits_available] -> claude's answer
+	jq -cn --argjson fp "$1" --argjson fr "$2" --argjson wp "$3" --argjson wr "$4" --argjson ok "${5:-true}" \
+		'{type: "control_response", response: {subtype: "success", request_id: "u1", response: {rate_limits_available: $ok,
+		  rate_limits: {five_hour: {utilization: $fp, resets_at: $fr}, seven_day: {utilization: $wp, resets_at: $wr}}}}}'
+}
+
+stub_usage() { # the usage_response arguments -> a fake claude giving that answer
+	usage_response "$@" >"$CASE_DIR/response"
 	stub_claude "cat >/dev/null; cat '$CASE_DIR/response'"
 }
 
@@ -862,6 +871,18 @@ case_poll_unused_window_keeps_same_second_readings() {
 	assert_empty_stderr "same second as an unused window"
 }
 
+case_poll_unused_window_yields_to_a_later_reading() {
+	local t
+	t=$(now)
+	stub_usage 0 null 34 "$(iso "$((t + 86400))")"
+	run_polling_sl "$(payload)"
+	wait_for_poll
+	sleep 1 # the session's response must be received in a later second than the poll's answer
+	run_sl "$(api_payload 6000 41 "$((t + 3600))")"
+	assert_contains "a reading received after the unused window wins" "$(plain_line 2)" " 41%"
+	assert_empty_stderr "reading after an unused window"
+}
+
 case_limits_unused_shape_is_believed_from_the_poll_only() {
 	local t reset
 	t=$(now)
@@ -899,7 +920,7 @@ case_poll_invocation() {
 	assert_eq "runs in the cache directory" "$(cd "$CACHE" && pwd -P)" "$(cat "$CASE_DIR/cwd")"
 	assert_eq "the child cannot poll again" 0 "$(cat "$CASE_DIR/child-interval")"
 	for arg in -p --safe-mode --no-session-persistence '--input-format stream-json' '--output-format stream-json' --verbose; do
-		assert_contains "argument $arg" "$(cat "$CASE_DIR/args")" "$arg"
+		assert_contains "argument $arg" " $(cat "$CASE_DIR/args") " " $arg "
 	done
 }
 
@@ -909,6 +930,18 @@ case_poll_waits_for_the_interval() {
 	run_polling_sl "$(payload)"
 	sleep 1
 	assert_eq "recent attempt: source not called" 0 "$(calls)"
+}
+
+case_poll_default_interval_is_a_minute() {
+	stub_claude 'cat >/dev/null'
+	printf '%s 0\n' "$(($(now) - 30))" >"$CACHE/.usage-poll.state"
+	POLL_INTERVAL='' run_sl "$(payload)"
+	sleep 1
+	assert_eq "default interval: not due after 30 s" 0 "$(calls)"
+	printf '%s 0\n' "$(($(now) - 61))" >"$CACHE/.usage-poll.state"
+	POLL_INTERVAL='' run_sl "$(payload)"
+	wait_for_poll
+	assert_eq "default interval: due after a minute" 1 "$(calls)"
 }
 
 case_poll_success_resets_the_backoff() {
@@ -932,9 +965,12 @@ case_poll_backs_off_after_failures() {
 }
 
 case_poll_failures_leave_the_payload() {
-	local body live
+	local body live reset usable unavailable
+	reset="$(iso "$(($(now) + 3600))")"
+	usable="$(usage_response 12 "$reset" 34 "$reset")"
+	unavailable="$(usage_response 12 "$reset" 34 "$reset" false)"
 	for body in 'exit 1' 'cat >/dev/null; echo garbage' \
-		"cat >/dev/null; echo '{\"type\":\"control_response\",\"response\":{\"response\":{\"rate_limits_available\":false}}}'"; do
+		"cat >/dev/null; echo '$unavailable'" "cat >/dev/null; echo '$usable'; exit 1"; do
 		fresh_sandbox
 		stub_claude "$body"
 		live="$(limits_payload 41 "$(($(now) + 3600))")"
@@ -948,14 +984,24 @@ case_poll_failures_leave_the_payload() {
 	done
 }
 
-case_poll_slow_source_is_not_waited_for_and_gets_killed() {
-	local start
-	stub_claude 'exec sleep 10'
-	start=$(now)
-	POLL_TIMEOUT=2 run_polling_sl "$(payload)"
-	[ $(($(now) - start)) -lt 5 ] && pass || fail "the statusline waited for the poll"
+case_poll_is_not_waited_for() {
+	stub_claude_held
+	POLL_TIMEOUT=600 run_polling_sl "$(payload)"
+	[ ! -e "$CASE_DIR/ended" ] && pass || fail "the statusline waited for the poll"
+	: >"$CASE_DIR/release"
+	wait_for_poll
+}
+
+case_poll_hung_source_is_killed() {
+	local reset
+	reset="$(iso "$(($(now) + 3600))")"
+	usage_response 12 "$reset" 34 "$reset" >"$CASE_DIR/response"
+	# Answers only if it is still alive 5 s in, well past the 1 s timeout.
+	stub_claude "cat >/dev/null; for _ in \$(seq 1 50); do sleep 0.1; done; cat '$CASE_DIR/response'"
+	POLL_TIMEOUT=1 run_polling_sl "$(payload)"
 	wait_for_poll
 	assert_eq "hung source counts as a failure" 1 "$(failure_count)"
+	[ ! -e "$CACHE/account-usage.limits.json" ] && pass || fail "the hung source lived to answer"
 }
 
 case_poll_survives_a_cancelled_statusline_run() {
@@ -1003,7 +1049,7 @@ case_poll_lock() {
 
 case_poll_long_running_keeps_its_lock() {
 	local _
-	stub_claude "cat >/dev/null; for _ in \$(seq 1 200); do [ -f '$CASE_DIR/release' ] && break; sleep 0.1; done"
+	stub_claude_held
 	POLL_TIMEOUT=600 run_polling_sl "$(payload)"
 	for _ in $(seq 1 50); do
 		[ -f "$CASE_DIR/calls" ] && break
