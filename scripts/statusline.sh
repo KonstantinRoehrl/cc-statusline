@@ -5,7 +5,7 @@
 #   1) model + effort  | folder · git branch
 #   2) ctx meter        | rolling (5h) meter + reset clock
 #   3) cache meter       | weekly meter + reset
-#   4) lines +/- (session)
+#   4) lines +/- (session) | tokens in/out · session cost estimate
 #
 # ASCII/Unicode-block visualizers, no emojis. Color = health (green good, orange
 # watch, red bad); for cache-hit the scale inverts since higher is better.
@@ -29,10 +29,10 @@ LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 
 # Claude Code builds `rate_limits` from this session's own last API response, so an idle session
 # shows frozen numbers while other sessions keep spending. Each run therefore saves its snapshot to
-# the cache dir and merges everyone's: the newest window wins and, within it, the latest received
-# reading, because usage can be reset without `resets_at` changing. File age cannot stand in for
-# `received_at`: idle sessions rewrite their snapshot on every run. Best-effort throughout: any
-# failure degrades to the payload.
+# the cache dir and merges everyone's, including the one the account usage poll writes there: the
+# newest window wins and, within it, the latest received reading, because usage can be reset without
+# `resets_at` changing. File age cannot stand in for `received_at`: idle sessions rewrite their
+# snapshot on every run. Best-effort throughout: any failure degrades to the payload.
 PAYLOAD_RECEIVED_AT="$NOW" # stands when no stamp can be computed
 
 # `received_at` is now when the windows or the session's total API time differ from its previous
@@ -79,23 +79,35 @@ limits_prune() {
      return 0
 }
 
+# Refreshes the account usage snapshot for a later run; this one does not wait. The poll gets its own
+# process group, so that Claude Code cancelling a statusline run does not kill it. The group's redirect
+# is needed too: under `set -m` the forked child can complain about setpgid before its own applies.
+limits_poll() {
+     { set -m; "$LIB_DIR/usage-poll.sh" "$CACHE_DIR" </dev/null >/dev/null 2>&1 & set +m; } 2>/dev/null
+}
+
 # Merge all snapshots plus this payload; prints "<state> <pct> <resets_at>" for five_hour, then for
-# seven_day. State is `ok`; `lapsed` (snapshots exist but every window has reset: 0 %, reset time
-# unknown); or `absent` (no data anywhere). `awk 1` terminates every file with a newline so a
+# seven_day. State is `ok`; `lapsed` (snapshots exist but no window is running: 0 %, reset time
+# unknown); or `absent` (no data anywhere). Sources disagree on a window's reset time by some
+# seconds. An unused window has none yet; that shape counts only from the account poll, where it
+# voids every reading received before it. `awk 1` terminates every file with a newline so a
 # truncated file cannot swallow its neighbour's line; unparsable lines are skipped.
 limits_merge() {
      awk 1 "$CACHE_DIR"/*.limits.json 2>/dev/null |
           jq -nRr --argjson now "$NOW" --argjson at "$PAYLOAD_RECEIVED_AT" --arg cur "$JSON" '
-               def entries($k): [ .[] | ((.received_at | numbers) // 0) as $at | .[$k]? | select(type == "object")
-                    | select((.used_percentage | type) == "number" and (.resets_at | type) == "number")
-                    | {p: (.used_percentage | floor), r: (.resets_at | floor), at: $at} ];
+               def entries($k): [ .[] | ((.received_at | numbers) // 0) as $at | (.source == "account") as $polled
+                    | .[$k]? | select(type == "object")
+                    | select((.used_percentage | type) == "number"
+                         and ((.resets_at | type) == "number" or ($polled and .used_percentage == 0 and .resets_at == null)))
+                    | {p: (.used_percentage | floor), r: (.resets_at | if . == null then . else floor end), at: $at} ];
                def merged($k):
                     entries($k) as $all
                     | if ($all | length) == 0 then "absent 0 0"
-                      else ($all | map(select(.r > $now))) as $live
+                      else ([ $all[] | select(.r == null) | .at ] | max) as $unused
+                           | ($all | map(select(.r != null and .r > $now and ($unused == null or .at >= $unused)))) as $live
                            | if ($live | length) == 0 then "lapsed 0 0"
                              else ($live | max_by(.r) | .r) as $r
-                                  | "ok \($live | map(select(.r == $r)) | max_by([.at, .p]) | .p) \($r)"
+                                  | "ok \($live | map(select($r - .r < 60)) | max_by([.at, .p]) | .p) \($r)"
                              end
                       end;
                [ inputs | fromjson? | select(type == "object") ]
@@ -156,7 +168,10 @@ if [ -n "$BRANCH" ]; then
 else
      DIRBRANCH="${FOLDER}"
 fi
-if [ "${#DIRBRANCH}" -gt 40 ]; then DIRBRANCH="${DIRBRANCH:0:39}…"; fi
+WT_MARK="" DIR_MAX=40
+if [ -n "$(j '.workspace.git_worktree | strings')" ]; then WT_MARK="⑂ " DIR_MAX=38; fi
+if [ "${#DIRBRANCH}" -gt "$DIR_MAX" ]; then DIRBRANCH="${DIRBRANCH:0:DIR_MAX-1}…"; fi
+DIRBRANCH="${WT_MARK}${DIRBRANCH}"
 
 # PR segment ("#42 ✓"), appended after the truncated folder · branch so it is never cut off.
 # Claude Code sends `pr` only while an open PR exists; `kind: "mr"` marks a GitLab merge request.
@@ -171,6 +186,10 @@ if [ -n "$PR_REF" ]; then
              draft) PR_MARK="${C_LABEL}◌" ;;
              *) PR_MARK="" ;;
      esac
+     # The URL goes inside a terminal escape sequence, so one holding any control character is dropped.
+     PR_URL="$(j '.pr.url | strings | select((startswith("http://") or startswith("https://"))
+          and all(explode[]; . > 31 and (. < 127 or . > 159)))')"
+     [ -n "$PR_URL" ] && PR_REF="${ESC}]8;;${PR_URL}"$'\a'"${PR_REF}${ESC}]8;;"$'\a'
      PR_SEG=" ${C_VAL}${PR_REF}${PR_MARK:+ }${PR_MARK}${RESET}"
 fi
 
@@ -187,8 +206,13 @@ CACHE_PCT="$(j '
  | select($den > 0)
  | ($r * 100 / $den) | floor')"
 
+# Set once the cache's expiry has passed, whatever `warm` still says.
+CACHE_COLD="$(j '.prompt_cache | objects | select(.caching_observed != false)
+     | .expires_at | numbers | select(. <= '"$NOW"') | "cold"')"
+
 limits_save
 limits_prune
+limits_poll
 read -r FH_STATE FH_PCT FH_RESETS_AT WK_STATE WK_PCT WK_RESETS_AT <<<"$(limits_merge)"
 [ "${FH_STATE:-absent}" = absent ] && FH_PCT=""
 [ "${WK_STATE:-absent}" = absent ] && WK_PCT=""
@@ -197,6 +221,7 @@ LINES_ADDED="$(j '.cost.total_lines_added // 0')"
 LINES_REMOVED="$(j '.cost.total_lines_removed // 0')"
 TOTAL_IN="$(j '.context_window.total_input_tokens // empty')"
 TOTAL_OUT="$(j '.context_window.total_output_tokens // empty')"
+COST="$(j '.cost.total_cost_usd | numbers')"
 
 LBLW=8
 GUT="   "
@@ -206,10 +231,19 @@ COL_W=21   # visible width of every left-column value: a meter plus room for " /
 # Spaces completing a left-column value that already shows $1 visible characters.
 col_pad() { printf '%*s' "$((COL_W > $1 ? COL_W - $1 : 0))" ''; }
 
-# Prompt-cache countdown cell " ◷NNm" (padded to COL_W - METER_W visible chars) while the cache is
-# warm; nothing otherwise. Red once 20% of the TTL is left (60 s when the TTL is not 5m/1h).
+# Prompt-cache cell " ◷<text>", padded to COL_W - METER_W visible chars.
+cache_cell() { # $1 color  $2 text
+     printf ' %s◷%s%s%s' "$1" "$2" "$RESET" "$(col_pad "$((METER_W + 2 + ${#2}))")"
+}
+
+# " ◷cold" in red once the cache has expired, the countdown " ◷NNm" while it is warm, nothing
+# otherwise. The countdown turns red once 20% of the TTL is left (60 s when the TTL is not 5m/1h).
 cache_countdown() {
      local expires ttl ttl_s left txt color
+     if [ -n "$CACHE_COLD" ]; then
+          cache_cell "$C_RED" cold
+          return 0
+     fi
      expires="$(j '(.prompt_cache // empty) | select(type == "object" and .warm == true and .caching_observed != false)
              | (.expires_at // empty) | select(type == "number") | floor')"
      [ -n "$expires" ] || return 0
@@ -231,7 +265,7 @@ cache_countdown() {
      else
              [ "$left" -le 60 ] && color="$C_RED"
      fi
-     printf ' %s◷%s%s%s' "$color" "$txt" "$RESET" "$(col_pad "$((METER_W + 2 + ${#txt}))")"
+     cache_cell "$color" "$txt"
 }
 
 # Colored 4-wide right-justified percentage, e.g. " 62%".
@@ -251,8 +285,11 @@ mseg_na() { # $1 label
 # Line 1: identity (model | folder · branch); model padded to the left-column value width.
 MODELSTR="$MODEL"
 [ -n "$EFFORT" ] && MODELSTR="$MODEL ($EFFORT)"
-[ "${#MODELSTR}" -gt "$COL_W" ] && MODELSTR="${MODELSTR:0:COL_W}"
-line1="$(printf '%s%-*s%s%s%-*s%s' "$C_LABEL" "$LBLW" 'model' "$RESET" "$C_CYAN" "$COL_W" "$MODELSTR" "$RESET")"
+FAST_MARK="" FAST_W=0
+if [ "$(j '.fast_mode == true')" = true ]; then FAST_MARK=" »" FAST_W=2; fi
+[ "${#MODELSTR}" -gt "$((COL_W - FAST_W))" ] && MODELSTR="${MODELSTR:0:COL_W-FAST_W}"
+# Padded by character count: `printf` field widths count bytes, and "»" is two.
+line1="$(printf '%s%-*s%s%s%s%s%s%s' "$C_LABEL" "$LBLW" 'model' "$RESET" "$C_CYAN" "$MODELSTR" "$FAST_MARK" "$(col_pad "$((${#MODELSTR} + FAST_W))")" "$RESET")"
 line1="${line1}${GUT}$(printf '%s%-*s%s%s%s%s' "$C_LABEL" "$LBLW" 'dir' "$RESET" "$C_VAL" "$DIRBRANCH" "$RESET")${PR_SEG}"
 
 # Left column: ctx (row A) + cache (row B).
@@ -263,8 +300,9 @@ else
      left_a="$(mseg_na 'ctx')"
 fi
 if [ -n "$CACHE_PCT" ]; then
+     if [ -n "$CACHE_COLD" ]; then cc="$C_LABEL"; else cc="$(gradient_better "$CACHE_PCT" 70 40)"; fi
      COUNTDOWN="$(cache_countdown)"
-     left_b="$(mseg 'cache' "$CACHE_PCT" "$(gradient_better "$CACHE_PCT" 70 40)")${COUNTDOWN:-$(col_pad "$METER_W")}"
+     left_b="$(mseg 'cache' "$CACHE_PCT" "$cc")${COUNTDOWN:-$(col_pad "$METER_W")}"
 else
      left_b="$(mseg_na 'cache')"
 fi
@@ -306,6 +344,11 @@ if [ -n "$TOTAL_IN" ] && [ -n "$TOTAL_OUT" ]; then
 	line4="${line4}${GUT}$(printf '%s%-*s%s%s' "$C_LABEL" "$LBLW" 'tokens' "$RESET" "$TOKENS_VAL")"
 else
 	line4="${line4}${GUT}$(printf '%s%-*s%s%s%s' "$C_LABEL" "$LBLW" 'tokens' "$RESET" "$C_NA" 'n/a')${RESET}"
+fi
+
+# Formatted under the C locale: a comma-decimal locale rejects jq's number.
+if [ -n "$COST" ]; then
+     COST="$(LC_ALL=C; printf '%.2f' "$COST" 2>/dev/null)" && line4="${line4}${C_VAL} · ~\$${COST}${RESET}"
 fi
 
 printf '%s\n%s\n%s\n%s\n' "$line1" "$line2" "$line3" "$line4"
