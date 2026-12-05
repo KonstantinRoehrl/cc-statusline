@@ -166,7 +166,10 @@ if [ -n "$PR_REF" ]; then
      PR_SEG=" ${C_VAL}${PR_REF}${PR_MARK:+ }${PR_MARK}${RESET}"
 fi
 
-CTX_PCT="$(j '(.context_window.used_percentage // empty) | select(. != null) | floor')"
+# Share of the model's full window; `used_percentage` is not read.
+read -r CTX_PCT CTX_WINDOW <<<"$(j '(.context_window.total_input_tokens | numbers | select(. > 0)) as $t
+     | (.context_window.context_window_size | numbers | select(. > 0)) as $w
+     | "\($t * 100 / $w | floor) \($w | floor)"')"
 
 CACHE_PCT="$(j '
  (.context_window.current_usage) as $u
@@ -190,12 +193,12 @@ TOTAL_OUT="$(j '.context_window.total_output_tokens // empty')"
 LBLW=8
 GUT="   "
 METER_W=15 # mseg: 10-dot bar + space + 4-wide percentage
-COL_W=20   # visible width of every left-column value: a meter plus room for " ◷NNm"
+COL_W=21   # visible width of every left-column value: a meter plus room for " /200k" or " ◷NNm"
 
 # Spaces completing a left-column value that already shows $1 visible characters.
 col_pad() { printf '%*s' "$((COL_W > $1 ? COL_W - $1 : 0))" ''; }
 
-# Prompt-cache countdown cell " ◷NNm" (exactly COL_W - METER_W visible chars) while the cache is
+# Prompt-cache countdown cell " ◷NNm" (padded to COL_W - METER_W visible chars) while the cache is
 # warm; nothing otherwise. Red once 20% of the TTL is left (60 s when the TTL is not 5m/1h).
 cache_countdown() {
      local expires ttl ttl_s left txt color
@@ -206,7 +209,7 @@ cache_countdown() {
      [ "$left" -gt 0 ] || return 0
      ttl="$(j '.prompt_cache.ttl // empty')"
      case "$ttl" in 5m) ttl_s=300 ;; 1h) ttl_s=3600 ;; *) ttl_s=0 ;; esac
-     # Whole minutes up to 99m, then whole hours: the cell is only COL_W - METER_W wide.
+     # Whole minutes up to 99m, then whole hours, keeping the text within three characters.
      if [ "$left" -lt 60 ]; then
              txt='<1m'
      elif [ "$left" -le $((99 * 60)) ]; then
@@ -246,7 +249,8 @@ line1="${line1}${GUT}$(printf '%s%-*s%s%s%s%s' "$C_LABEL" "$LBLW" 'dir' "$RESET"
 
 # Left column: ctx (row A) + cache (row B).
 if [ -n "$CTX_PCT" ]; then
-     left_a="$(mseg 'ctx' "$CTX_PCT" "$(gradient_worse "$CTX_PCT" 40 65)")$(col_pad "$METER_W")"
+     CTX_LABEL="/$(fmt_window "$CTX_WINDOW")"
+     left_a="$(mseg 'ctx' "$CTX_PCT" "$(gradient_worse "$CTX_PCT" 40 65)") ${C_LABEL}${CTX_LABEL}${RESET}$(col_pad "$((METER_W + 1 + ${#CTX_LABEL}))")"
 else
      left_a="$(mseg_na 'ctx')"
 fi
@@ -280,7 +284,8 @@ fi
 line2="${left_a}${GUT}${right_a}"
 line3="${left_b}${GUT}${right_b}"
 
-# Line 4: session diff size (+added/-removed) + cumulative tokens (right column).
+# Line 4: session diff size (+added/-removed) + current-context input and latest-response output
+# tokens (right column).
 # Left-column value is padded to COL_W visible chars, matching the meter rows, so the
 # right-column GUT lands in the same place as the dir/rolling/week rows above it.
 LINES_PLAIN="+${LINES_ADDED} -${LINES_REMOVED}"

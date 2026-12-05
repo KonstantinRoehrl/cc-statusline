@@ -35,7 +35,7 @@ assert_empty_stderr() { # $1 name
 }
 
 # --- fixtures ---------------------------------------------------------------
-BASE_PAYLOAD='{"model":{"display_name":"Claude"},"session_id":"sess-base","workspace":{"current_dir":"/nonexistent/proj"},"cost":{"total_lines_added":3,"total_lines_removed":1},"context_window":{"used_percentage":40,"total_input_tokens":1200,"total_output_tokens":300,"current_usage":{"input_tokens":10,"cache_creation_input_tokens":10,"cache_read_input_tokens":80}}}'
+BASE_PAYLOAD='{"model":{"display_name":"Claude"},"session_id":"sess-base","workspace":{"current_dir":"/nonexistent/proj"},"cost":{"total_lines_added":3,"total_lines_removed":1},"context_window":{"used_percentage":23,"total_input_tokens":80000,"context_window_size":200000,"total_output_tokens":300,"current_usage":{"input_tokens":10,"cache_creation_input_tokens":10,"cache_read_input_tokens":80}}}'
 
 now() { date +%s; }
 
@@ -468,6 +468,46 @@ case_pr_survives_branch_truncation() {
 	assert_contains "long folder is truncated" "$(plain_line 1)" "…"
 	assert_contains "pr survives truncation" "$(plain_line 1)" " #42 ✓"
 	assert_aligned "long folder with pr"
+}
+
+# --- cases: context meter ---------------------------------------------------
+ctx_payload() { # $1 JSON object deep-merged over BASE_PAYLOAD's context_window
+	payload "$(jq -cn --argjson c "$1" '{context_window: $c}')"
+}
+
+case_ctx_is_a_share_of_the_full_window() {
+	run_sl "$(ctx_payload '{"total_input_tokens":90857,"context_window_size":1000000,"used_percentage":23}')"
+	assert_contains "full window share" "$(plain_line 2)" "  9% /1M"
+	assert_not_contains "used_percentage is ignored" "$(plain_line 2)" "23%"
+	assert_contains "window label is muted" "$(raw_line 2)" "${C_LABEL}/1M"
+	assert_empty_stderr "full window share"
+	assert_aligned "full window share"
+}
+
+case_ctx_window_labels() {
+	local pair
+	for pair in '200000 /200k' '262144 /262k' '1000000 /1M' '1048576 /1M' '1500000 /1.5M' '2000000 /2M'; do
+		run_sl "$(ctx_payload "{\"context_window_size\":${pair% *}}")"
+		assert_contains "label for ${pair% *}" "$(plain_line 2)" "% ${pair#* } "
+		assert_aligned "label for ${pair% *}"
+	done
+}
+
+case_ctx_colour_follows_the_full_window() {
+	run_sl "$(ctx_payload '{"total_input_tokens":80000,"context_window_size":1000000,"used_percentage":90}')"
+	assert_contains "8% of the full window is green" "$(raw_line 2)" "$(gradient_worse 8 40 65)  8%"
+	run_sl "$(ctx_payload '{"total_input_tokens":140000,"context_window_size":200000,"used_percentage":10}')"
+	assert_contains "70% of the full window is red" "$(raw_line 2)" "$(gradient_worse 70 40 65) 70%"
+}
+
+case_ctx_unavailable_without_token_counts() {
+	local variant
+	for variant in '{"total_input_tokens":0}' '{"total_input_tokens":null}' '{"context_window_size":0}' '{"context_window_size":null}'; do
+		run_sl "$(ctx_payload "$variant")"
+		assert_contains "ctx n/a for $variant" "$(plain_line 2)" "ctx     n/a"
+		assert_empty_stderr "ctx n/a for $variant"
+		assert_aligned "ctx n/a for $variant"
+	done
 }
 
 # --- cases: runner ----------------------------------------------------------
