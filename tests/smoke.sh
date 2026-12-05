@@ -15,6 +15,13 @@ trap 'chmod -R u+rwx "$SANDBOX" 2>/dev/null; rm -rf "$SANDBOX"' EXIT
 PASSES=0
 FAILURES=0
 
+# Script runs get an `mv` that refuses /dev/null, the snapshot target when there is no session_id: a
+# regression that reaches the move must not replace the device file when the suite runs as root.
+GUARD_BIN="$SANDBOX/bin"
+mkdir "$GUARD_BIN"
+printf '%s\n' '#!/bin/sh' 'for last; do :; done' '[ "$last" = /dev/null ] && exit 1' 'exec /bin/mv "$@"' >"$GUARD_BIN/mv"
+chmod +x "$GUARD_BIN/mv"
+
 # --- assertions -------------------------------------------------------------
 pass() { PASSES=$((PASSES + 1)); }
 fail() { # $1 message
@@ -38,6 +45,12 @@ assert_empty_stderr() { # $1 name
 BASE_PAYLOAD='{"model":{"display_name":"Claude"},"session_id":"sess-base","workspace":{"current_dir":"/nonexistent/proj"},"cost":{"total_lines_added":3,"total_lines_removed":1},"context_window":{"used_percentage":23,"total_input_tokens":80000,"context_window_size":200000,"total_output_tokens":300,"current_usage":{"input_tokens":10,"cache_creation_input_tokens":10,"cache_read_input_tokens":80}}}'
 
 now() { date +%s; }
+
+utf8_locale() { # an installed UTF-8 locale, en_US first, or nothing: bash warns when told to use a missing one
+	local all
+	all="$(locale -a 2>/dev/null | grep -iE '\.utf-?8$')"
+	{ grep '^en_US' <<<"$all" || printf '%s\n' "$all"; } | head -n 1
+}
 
 payload() { # $1 optional JSON object deep-merged over BASE_PAYLOAD
 	local overlay="${1:-}"
@@ -94,7 +107,7 @@ assert_stamped_since() { # $1 name  $2 file stem  $3 epoch the received_at must 
 
 run_sl() { # $1 payload -> sets OUT (stdout), ERR (stderr)
 	local err_file="$CASE_DIR/stderr"
-	OUT="$(printf '%s' "$1" | env -u CLAUDE_CONFIG_DIR HOME="$HOME_DIR" CC_STATUSLINE_CACHE_DIR="$CACHE" "$SCRIPT" 2>"$err_file")"
+	OUT="$(printf '%s' "$1" | env -u CLAUDE_CONFIG_DIR PATH="$GUARD_BIN:$PATH" HOME="$HOME_DIR" CC_STATUSLINE_CACHE_DIR="$CACHE" "$SCRIPT" 2>"$err_file")"
 	ERR="$(cat "$err_file")"
 }
 
@@ -261,6 +274,16 @@ case_limits_lone_session_shows_its_dropped_window_as_reset() {
 	done
 }
 
+case_limits_new_window_replaces_the_lapsed_one() {
+	local t reset
+	t=$(now)
+	reset=$((t + 3600))
+	write_stamped_snapshot sess-base $((t - 600)) 5000 90 "$((t - 100))"
+	run_sl "$(api_payload 6000 12 "$reset")"
+	assert_eq "snapshot holds the payload's new window" "12 $reset" \
+		"$(snapshot_field sess-base '"\(.five_hour.used_percentage) \(.five_hour.resets_at)"')"
+}
+
 case_limits_dropped_live_window_is_not_kept() {
 	local t week
 	t=$(now)
@@ -314,15 +337,17 @@ case_limits_payload_without_session_id_counts_as_received_now() {
 	write_stamped_snapshot sess-other $((t - 60)) 1 100 "$reset"
 	run_sl "$(limits_payload 52 "$reset" | jq -c 'del(.session_id)')"
 	assert_contains "no session_id: payload is the newest reading" "$(plain_line 2)" " 52%"
+	assert_eq "no session_id: nothing is written" "sess-other.limits.json" "$(ls -A "$CACHE")"
 	assert_empty_stderr "no session_id"
 }
 
 case_limits_corrupt_own_snapshot_is_replaced() {
-	local t damaged
+	local t damaged utf8
 	t=$(now)
-	for damaged in '{"five_hour":' '{"five_hour":\0\0'; do
+	utf8="$(utf8_locale)" # BSD tr rejects invalid UTF-8 only under a UTF-8 locale
+	for damaged in '{"five_hour":' '{"five_hour":\0\0' '{"five_hour":\0377\0376'; do
 		printf '%b' "$damaged" >"$CACHE/sess-base.limits.json"
-		run_sl "$(api_payload 5000 12 "$((t + 3600))")"
+		LC_ALL="$utf8" run_sl "$(api_payload 5000 12 "$((t + 3600))")"
 		assert_contains "corrupt own snapshot $damaged" "$(plain_line 2)" " 12%"
 		assert_stamped_since "corrupt own snapshot $damaged" sess-base "$t"
 		assert_empty_stderr "corrupt own snapshot $damaged"
@@ -380,7 +405,7 @@ case_limits_corrupt_cache_file() {
 	t=$(now)
 	reset=$((t + 3600))
 	write_stamped_snapshot sess-base $((t - 600)) 5000 7 "$reset"
-	write_stamped_snapshot sess-good $((t - 300)) 1 26 "$reset"
+	write_stamped_snapshot sess-usable $((t - 300)) 1 26 "$reset" # must sort directly after sess-truncated
 	run_sl "$(api_payload 5000 7 "$reset")"
 	clean="$OUT"
 	assert_contains "healthy snapshot beats the idle payload" "$(plain_line 2)" " 26%"

@@ -45,8 +45,9 @@ limits_save() {
      sid="$(j '.session_id // empty')"
      sid="${sid//[^A-Za-z0-9_-]/_}"
      [ -n "$sid" ] && file="$CACHE_DIR/$sid.limits.json"
-     # NUL bytes are stripped because bash 4.4+ warns about them in a command substitution.
-     read -r at snapshot <<<"$(printf '%s' "$JSON" | jq -r --argjson now "$NOW" --arg prev "$(cat "$file" 2>/dev/null | tr -d '\000')" '
+     # NUL bytes are stripped because bash 4.4+ warns about them in a command substitution; in the C
+     # locale, because BSD `tr` otherwise rejects invalid UTF-8 on stderr.
+     read -r at snapshot <<<"$(printf '%s' "$JSON" | jq -r --argjson now "$NOW" --arg prev "$(cat "$file" 2>/dev/null | LC_ALL=C tr -d '\000')" '
           (.cost.total_api_duration_ms? // null) as $api
           | ([ $prev | fromjson? | select(type == "object") ] | first) as $old
           | (.rate_limits // {}) | {five_hour, seven_day}
