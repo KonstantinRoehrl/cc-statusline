@@ -22,8 +22,10 @@ mkdir "$GUARD_BIN"
 printf '%s\n' '#!/bin/sh' 'for last; do :; done' '[ "$last" = /dev/null ] && exit 1' 'exec /bin/mv "$@"' >"$GUARD_BIN/mv"
 chmod +x "$GUARD_BIN/mv"
 
+BEL=$'\a'
+
 # --- assertions -------------------------------------------------------------
-pass() { PASSES=$((PASSES + 1)); }
+pass(){ PASSES=$((PASSES + 1)); }
 fail() { # $1 message
 	FAILURES=$((FAILURES + 1))
 	printf 'FAIL: %s\n' "$1" >&2
@@ -111,7 +113,7 @@ run_sl() { # $1 payload -> sets OUT (stdout), ERR (stderr)
 	ERR="$(cat "$err_file")"
 }
 
-strip_ansi() { sed "s/${ESC}\[[0-9;]*m//g"; }
+strip_ansi() { sed -e "s/${ESC}\[[0-9;]*m//g" -e "s/${ESC}\]8;;[^${BEL}]*${BEL}//g"; }
 plain_line() { printf '%s\n' "$OUT" | strip_ansi | sed -n "${1}p"; } # $1 line number, ANSI removed
 raw_line() { printf '%s\n' "$OUT" | sed -n "${1}p"; }                 # $1 line number, escapes kept
 
@@ -515,7 +517,6 @@ case_countdown_hidden_without_a_warm_cache() {
 		'{"prompt_cache":null}' \
 		'{"prompt_cache":{"warm":false,"caching_observed":true,"ttl":"1h","expires_at":9999999999}}' \
 		'{"prompt_cache":{"warm":true,"caching_observed":true,"ttl":"1h","expires_at":null}}' \
-		"$(jq -cn --argjson t "$t" '{prompt_cache: {warm: true, caching_observed: true, ttl: "1h", expires_at: ($t - 5)}}')" \
 		"$(jq -cn --argjson t "$t" '{prompt_cache: {warm: true, caching_observed: false, ttl: "1h", expires_at: ($t + 3000)}}')"; do
 		run_sl "$(payload "$variant")"
 		assert_not_contains "no countdown for $variant" "$(plain_line 3)" "◷"
@@ -613,6 +614,142 @@ case_ctx_unavailable_without_token_counts() {
 		assert_contains "ctx n/a for $variant" "$(plain_line 2)" "ctx     n/a"
 		assert_empty_stderr "ctx n/a for $variant"
 		assert_aligned "ctx n/a for $variant"
+	done
+}
+
+# --- cases: PR link and session markers -------------------------------------
+case_pr_url_is_a_link() {
+	run_sl "$(pr_payload '{"number":42,"url":"https://github.com/o/r/pull/42","review_state":"approved"}')"
+	assert_contains "PR number links to its URL" "$(raw_line 1)" "${ESC}]8;;https://github.com/o/r/pull/42${BEL}#42${ESC}]8;;${BEL}"
+	assert_contains "linked PR reads as before" "$(plain_line 1)" " #42 ✓"
+	assert_empty_stderr "linked PR"
+	assert_aligned "linked PR"
+}
+
+case_pr_url_that_is_not_safe_is_not_linked() {
+	local variant
+	for variant in '{"number":42}' '{"number":42,"url":null}' '{"number":42,"url":7}' \
+		'{"number":42,"url":"file:///etc/passwd"}' '{"number":42,"url":"javascript:alert(1)"}' \
+		'{"number":42,"url":"https://x.test/\u001b]0;t"}' '{"number":42,"url":"https://x.test/\u0007"}' \
+		'{"number":42,"url":"https://x.test/\n"}' '{"number":42,"url":"https://x.test/\u009b"}'; do
+		run_sl "$(pr_payload "$variant")"
+		assert_not_contains "no link for $variant" "$(raw_line 1)" "]8;;"
+		assert_contains "plain number for $variant" "$(plain_line 1)" " #42"
+		assert_empty_stderr "no link for $variant"
+	done
+}
+
+case_fast_mode_marker() {
+	local base variant
+	run_sl "$(payload)"
+	base="$(col_of 1 dir)"
+	run_sl "$(payload '{"fast_mode":true,"effort":{"level":"high"},"model":{"display_name":"Opus 5.5"}}')"
+	assert_contains "fast mode marker" "$(plain_line 1)" "Opus 5.5 (high) »"
+	assert_eq "fast mode keeps the right column" "$base" "$(col_of 1 dir)"
+	assert_aligned "fast mode"
+	run_sl "$(payload '{"fast_mode":true,"effort":{"level":"medium"},"model":{"display_name":"A very long model name"}}')"
+	assert_contains "long name is cut, marker kept" "$(plain_line 1)" "A very long model n »"
+	assert_eq "long name keeps the right column" "$base" "$(col_of 1 dir)"
+	assert_empty_stderr "fast mode"
+	for variant in '{}' '{"fast_mode":false}' '{"fast_mode":null}' '{"fast_mode":"true"}'; do
+		run_sl "$(payload "$variant")"
+		assert_not_contains "no fast marker for $variant" "$(plain_line 1)" "»"
+	done
+}
+
+case_worktree_marker() {
+	local base variant
+	run_sl "$(payload)"
+	base="$(col_of 1 dir)"
+	run_sl "$(payload '{"workspace":{"git_worktree":"feature-xyz"}}')"
+	assert_contains "worktree marker" "$(plain_line 1)" "dir     ⑂ proj"
+	assert_not_contains "worktree name is not shown" "$(plain_line 1)" "feature-xyz"
+	assert_eq "worktree keeps the right column" "$base" "$(col_of 1 dir)"
+	assert_empty_stderr "worktree"
+	assert_aligned "worktree"
+	for variant in '{}' '{"workspace":{"git_worktree":""}}' '{"workspace":{"git_worktree":null}}'; do
+		run_sl "$(payload "$variant")"
+		assert_not_contains "no worktree marker for $variant" "$(plain_line 1)" "⑂"
+	done
+}
+
+case_worktree_marker_survives_truncation() {
+	local long_dir
+	long_dir="/nonexistent/$(printf 'a%.0s' $(seq 1 60))"
+	run_sl "$(payload "$(jq -cn --arg d "$long_dir" '{workspace: {current_dir: $d, git_worktree: "w"}, pr: {number: 42}}')")"
+	assert_contains "marker, cut folder and PR" "$(plain_line 1)" "dir     ⑂ $(printf 'a%.0s' $(seq 1 37))… #42"
+	assert_aligned "long folder in a worktree"
+}
+
+# --- cases: cost estimate ---------------------------------------------------
+case_cost_estimate_follows_the_tokens() {
+	run_sl "$(payload '{"cost":{"total_cost_usd":1.4161}}')"
+	assert_contains "cost after tokens" "$(plain_line 4)" 'tokens  80.0k in · 300 out · ~$1.42'
+	assert_empty_stderr "cost"
+	assert_aligned "cost"
+	run_sl "$(payload '{"cost":{"total_cost_usd":0}}')"
+	assert_contains "zero cost" "$(plain_line 4)" '~$0.00'
+	run_sl "$(payload '{"cost":{"total_cost_usd":1.4161},"context_window":{"total_input_tokens":null}}')"
+	assert_contains "cost beside missing tokens" "$(plain_line 4)" 'tokens  n/a · ~$1.42'
+}
+
+case_cost_absent_leaves_the_row_alone() {
+	local variant line
+	for variant in '{}' '{"cost":{"total_cost_usd":null}}' '{"cost":{"total_cost_usd":"1.4"}}'; do
+		run_sl "$(payload "$variant")"
+		line="$(plain_line 4)"
+		case "$line" in *"300 out") pass ;; *) fail "no cost for $variant: [$line]" ;; esac
+		assert_empty_stderr "no cost for $variant"
+	done
+}
+
+comma_locale() { locale -a 2>/dev/null | grep -iE '^(de_DE|de_AT|fr_FR)\.utf-?8$' | head -n 1; }
+
+case_cost_ignores_a_comma_decimal_locale() {
+	local loc
+	loc="$(comma_locale)"
+	if [ -z "$loc" ]; then
+		echo "SKIP: no comma-decimal locale installed"
+		return 0
+	fi
+	LC_ALL="$loc" run_sl "$(payload '{"cost":{"total_cost_usd":1.4161}}')"
+	assert_contains "cost under $loc" "$(plain_line 4)" '~$1.42'
+	assert_empty_stderr "cost under $loc"
+}
+
+# --- cases: expired prompt cache --------------------------------------------
+expired_payload() { # [$1 JSON object merged over an expired prompt_cache]
+	local overlay="${1:-}"
+	[ -n "$overlay" ] || overlay='{}'
+	payload "$(jq -cn --argjson exp "$(($(now) - 300))" --argjson o "$overlay" \
+		'{prompt_cache: ({warm: false, caching_observed: true, ttl: "1h", expires_at: $exp} + $o)}')"
+}
+
+case_cold_cache_is_marked() {
+	local variant warm_col
+	run_sl "$(cache_payload 3000 1h)"
+	warm_col="$(col_of 3 week)"
+	for variant in '{"warm":false}' '{"warm":true}'; do
+		run_sl "$(expired_payload "$variant")"
+		assert_contains "cold marker $variant" "$(raw_line 3)" "${C_RED}◷cold"
+		assert_contains "dimmed dots $variant" "$(raw_line 3)" "${C_LABEL}●●●●●●●●${C_TRACK}"
+		assert_contains "dimmed percentage $variant" "$(raw_line 3)" "${C_LABEL} 80%"
+		assert_eq "cold keeps the right column $variant" "$warm_col" "$(col_of 3 week)"
+		assert_empty_stderr "cold $variant"
+		assert_aligned "cold $variant"
+	done
+}
+
+case_cold_marker_needs_evidence() {
+	local variant
+	for variant in "$(payload)" "$(payload '{"prompt_cache":null}')" \
+		"$(expired_payload '{"caching_observed":false}')" "$(expired_payload '{"expires_at":null}')" \
+		"$(expired_payload '{"expires_at":"soon"}')" \
+		"$(expired_payload | jq -c '.context_window.current_usage = null')"; do
+		run_sl "$variant"
+		assert_not_contains "no cold marker" "$(plain_line 3)" "cold"
+		assert_empty_stderr "no cold marker"
+		assert_aligned "no cold marker"
 	done
 }
 

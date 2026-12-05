@@ -6,15 +6,15 @@ A 4-line ANSI dashboard statusline for [Claude Code](https://claude.com/claude-c
 model   Sonnet 5 (high)         dir     Programming #42 ✓
 ctx     ●●●●●●●●●●   9% /1M     rolling ●●●●●●●●●●  62% ↻10:37
 cache   ●●●●●●●●●●  85% ◷50m    week    ●●●●●●●●●●  30% Mon 09:37
-lines   +214 -58                tokens  90.8k in · 12.1k out
+lines   +214 -58                tokens  90.8k in · 12.1k out · ~$1.42
 ```
 
 | Row | Left column | Right column |
 |---|---|---|
-| 1 | model + effort level | folder · git branch, then the open PR: `#42 ✓` approved, `✗` changes requested, `…` pending, `◌` draft (`!7` for a GitLab merge request); nothing when there is no open PR |
+| 1 | model + effort level, then `»` in fast mode | folder (`⑂` before it in a linked git worktree) · git branch, then the open PR: `#42 ✓` approved, `✗` changes requested, `…` pending, `◌` draft (`!7` for a GitLab merge request); nothing when there is no open PR. The PR number is a clickable link in terminals that support OSC 8 links (Terminal.app shows plain text) |
 | 2 | context meter, the share of the model's full context window (named beside it, e.g. `/1M`), not of the auto-compact window | rolling 5h rate-limit meter + reset clock |
-| 3 | prompt-cache hit-rate meter + `◷50m` time until the cache goes cold (red in its last 20% of the TTL; whole hours, e.g. `◷20h`, past 99 minutes) | weekly rate-limit meter + weekday-clock reset (⚡ early-exhaustion warning when projected to hit 100% before reset) |
-| 4 | session line diff (+added/-removed) | input tokens in the current context · output tokens of the latest response |
+| 3 | prompt-cache hit-rate meter + `◷50m` time until the cache goes cold (red in its last 20% of the TTL; whole hours, e.g. `◷20h`, past 99 minutes); once the cache has expired, a dimmed meter with `◷cold` in red | weekly rate-limit meter + weekday-clock reset (⚡ early-exhaustion warning when projected to hit 100% before reset) |
+| 4 | session line diff (+added/-removed) | input tokens in the current context · output tokens of the latest response · estimated session cost (`~$1.42`, a list-price estimate, not a subscription bill) |
 
 Meters are dotted bars, gradient-colored by health (green → amber → red as
 usage climbs; the cache-hit meter inverts the scale since higher is better).
