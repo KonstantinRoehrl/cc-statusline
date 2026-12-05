@@ -15,6 +15,13 @@ trap 'chmod -R u+rwx "$SANDBOX" 2>/dev/null; rm -rf "$SANDBOX"' EXIT
 PASSES=0
 FAILURES=0
 
+# Script runs get an `mv` that refuses /dev/null, the snapshot target when there is no session_id: a
+# regression that reaches the move must not replace the device file when the suite runs as root.
+GUARD_BIN="$SANDBOX/bin"
+mkdir "$GUARD_BIN"
+printf '%s\n' '#!/bin/sh' 'for last; do :; done' '[ "$last" = /dev/null ] && exit 1' 'exec /bin/mv "$@"' >"$GUARD_BIN/mv"
+chmod +x "$GUARD_BIN/mv"
+
 # --- assertions -------------------------------------------------------------
 pass() { PASSES=$((PASSES + 1)); }
 fail() { # $1 message
@@ -35,9 +42,15 @@ assert_empty_stderr() { # $1 name
 }
 
 # --- fixtures ---------------------------------------------------------------
-BASE_PAYLOAD='{"model":{"display_name":"Claude"},"session_id":"sess-base","workspace":{"current_dir":"/nonexistent/proj"},"cost":{"total_lines_added":3,"total_lines_removed":1},"context_window":{"used_percentage":40,"total_input_tokens":1200,"total_output_tokens":300,"current_usage":{"input_tokens":10,"cache_creation_input_tokens":10,"cache_read_input_tokens":80}}}'
+BASE_PAYLOAD='{"model":{"display_name":"Claude"},"session_id":"sess-base","workspace":{"current_dir":"/nonexistent/proj"},"cost":{"total_lines_added":3,"total_lines_removed":1},"context_window":{"used_percentage":23,"total_input_tokens":80000,"context_window_size":200000,"total_output_tokens":300,"current_usage":{"input_tokens":10,"cache_creation_input_tokens":10,"cache_read_input_tokens":80}}}'
 
 now() { date +%s; }
+
+utf8_locale() { # an installed UTF-8 locale, en_US first, or nothing: bash warns when told to use a missing one
+	local all
+	all="$(locale -a 2>/dev/null | grep -iE '\.utf-?8$')"
+	{ grep '^en_US' <<<"$all" || printf '%s\n' "$all"; } | head -n 1
+}
 
 payload() { # $1 optional JSON object deep-merged over BASE_PAYLOAD
 	local overlay="${1:-}"
@@ -70,9 +83,31 @@ limits_payload() { # windows_json arguments -> BASE_PAYLOAD with those rate_limi
 	payload "$(jq -cn --argjson w "$windows" '{rate_limits: $w}')"
 }
 
+write_stamped_snapshot() { # $1 file stem  $2 received_at  $3 api_ms, then the windows_json arguments -> a cache file in the current format
+	local stem="$1" at="$2" api="$3"
+	shift 3
+	windows_json "$@" | jq -c --argjson at "$at" --argjson api "$api" '. + {api_ms: $api, received_at: $at}' >"$CACHE/$stem.limits.json"
+}
+
+api_payload() { # $1 api_ms, then the windows_json arguments -> limits_payload with that cost.total_api_duration_ms
+	local api="$1"
+	shift
+	limits_payload "$@" | jq -c --argjson api "$api" '.cost.total_api_duration_ms = $api'
+}
+
+snapshot_field() { # $1 file stem  $2 jq filter
+	jq -r "$2" "$CACHE/$1.limits.json" 2>/dev/null
+}
+
+assert_stamped_since() { # $1 name  $2 file stem  $3 epoch the received_at must not precede
+	local at
+	at="$(snapshot_field "$2" '.received_at // 0')"
+	if [ "${at:-0}" -ge "$3" ]; then pass; else fail "$1: received_at [$at] is older than $3"; fi
+}
+
 run_sl() { # $1 payload -> sets OUT (stdout), ERR (stderr)
 	local err_file="$CASE_DIR/stderr"
-	OUT="$(printf '%s' "$1" | env -u CLAUDE_CONFIG_DIR HOME="$HOME_DIR" CC_STATUSLINE_CACHE_DIR="$CACHE" "$SCRIPT" 2>"$err_file")"
+	OUT="$(printf '%s' "$1" | env -u CLAUDE_CONFIG_DIR PATH="$GUARD_BIN:$PATH" HOME="$HOME_DIR" CC_STATUSLINE_CACHE_DIR="$CACHE" "$SCRIPT" 2>"$err_file")"
 	ERR="$(cat "$err_file")"
 }
 
@@ -119,15 +154,204 @@ case_baseline_full_payload() {
 }
 
 # --- cases: shared rate-limit snapshots -------------------------------------
-case_limits_max_across_sessions() {
-	local reset
-	reset=$(($(now) + 3600))
-	write_snapshot sess-a 7 "$reset"
-	write_snapshot sess-b 26 "$reset"
-	run_sl "$(limits_payload 7 "$reset")"
-	assert_contains "same window: highest percentage wins" "$(plain_line 2)" " 26%"
-	assert_empty_stderr "same window"
-	assert_aligned "same window"
+case_limits_later_reading_wins() {
+	local t reset
+	t=$(now)
+	reset=$((t + 3600))
+	write_stamped_snapshot sess-a $((t - 60)) 1 26 "$reset"
+	write_stamped_snapshot sess-b $((t - 30)) 1 7 "$reset"
+	run_sl "$(payload)"
+	assert_contains "same window: later reading wins" "$(plain_line 2)" "  7%"
+	assert_empty_stderr "later reading"
+	assert_aligned "later reading"
+}
+
+case_limits_same_second_higher_wins() {
+	local t reset
+	t=$(now)
+	reset=$((t + 3600))
+	write_stamped_snapshot sess-a $((t - 30)) 1 26 "$reset"
+	write_stamped_snapshot sess-b $((t - 30)) 1 7 "$reset"
+	run_sl "$(payload)"
+	assert_contains "same second: higher wins, first file" "$(plain_line 2)" " 26%"
+	write_stamped_snapshot sess-a $((t - 30)) 1 7 "$reset"
+	write_stamped_snapshot sess-b $((t - 30)) 1 26 "$reset"
+	run_sl "$(payload)"
+	assert_contains "same second: higher wins, second file" "$(plain_line 2)" " 26%"
+}
+
+case_limits_usage_reset_beats_stale_snapshots() {
+	local t reset week
+	t=$(now)
+	reset=$((t + 3600))
+	week=$((t + 86400))
+	write_snapshot sess-unstamped 100 "$reset" 100 "$week"
+	write_stamped_snapshot sess-stamped $((t - 600)) 1 100 "$reset" 100 "$week"
+	run_sl "$(api_payload 5000 52 "$reset" 52 "$week")"
+	assert_contains "rolling shows the post-reset reading" "$(plain_line 2)" " 52%"
+	assert_contains "weekly shows the post-reset reading" "$(plain_line 3)" " 52%"
+	assert_empty_stderr "usage reset"
+	assert_aligned "usage reset"
+}
+
+case_limits_unchanged_session_keeps_its_stamp() {
+	local t reset
+	t=$(now)
+	reset=$((t + 3600))
+	write_stamped_snapshot sess-base $((t - 600)) 5000 7 "$reset"
+	write_stamped_snapshot sess-other $((t - 300)) 1 26 "$reset"
+	run_sl "$(api_payload 5000 7 "$reset")"
+	assert_contains "idle session shows another session's newer reading" "$(plain_line 2)" " 26%"
+	assert_eq "unchanged reading keeps received_at" "$((t - 600))" "$(snapshot_field sess-base .received_at)"
+}
+
+case_limits_new_reading_refreshes_the_stamp() {
+	local t reset
+	t=$(now)
+	reset=$((t + 3600))
+	write_stamped_snapshot sess-base $((t - 600)) 5000 7 "$reset"
+	write_stamped_snapshot sess-other $((t - 300)) 1 26 "$reset"
+	run_sl "$(api_payload 6000 7 "$reset")"
+	assert_contains "new API response with the same numbers is a new reading" "$(plain_line 2)" "  7%"
+	assert_stamped_since "changed api_ms" sess-base "$t"
+	assert_eq "snapshot api_ms" 6000 "$(snapshot_field sess-base .api_ms)"
+	write_stamped_snapshot sess-base $((t - 600)) 6000 7 "$reset"
+	run_sl "$(api_payload 6000 9 "$reset")"
+	assert_contains "changed window numbers are a new reading" "$(plain_line 2)" "  9%"
+	assert_stamped_since "changed windows" sess-base "$t"
+}
+
+case_limits_first_snapshot_is_stamped_now() {
+	local t
+	t=$(now)
+	run_sl "$(api_payload 1234 12 "$((t + 3600))")"
+	assert_stamped_since "first snapshot" sess-base "$t"
+	assert_eq "first snapshot api_ms" 1234 "$(snapshot_field sess-base .api_ms)"
+}
+
+case_limits_old_format_snapshot_is_not_fresh_until_it_changes() {
+	local t reset
+	t=$(now)
+	reset=$((t + 3600))
+	write_snapshot sess-base 100 "$reset"
+	write_stamped_snapshot sess-other $((t - 300)) 1 52 "$reset"
+	run_sl "$(api_payload 5000 100 "$reset")"
+	assert_contains "old-format snapshot with the same windows is not fresh" "$(plain_line 2)" " 52%"
+	assert_eq "old format, same windows" 0 "$(snapshot_field sess-base .received_at)"
+	write_snapshot sess-base 100 "$reset"
+	run_sl "$(api_payload 5000 53 "$reset")"
+	assert_contains "old-format snapshot with different windows is fresh" "$(plain_line 2)" " 53%"
+	assert_stamped_since "old format, different windows" sess-base "$t"
+}
+
+case_limits_dropped_lapsed_window_is_not_a_new_reading() {
+	local t week
+	t=$(now)
+	week=$((t + 86400))
+	write_stamped_snapshot sess-base $((t - 600)) 5000 90 "$((t - 100))" 7 "$week"
+	write_stamped_snapshot sess-other $((t - 300)) 1 40 "$((t + 3600))" 26 "$week"
+	run_sl "$(api_payload 5000 90 "$((t - 100))" 7 "$week" | jq -c 'del(.rate_limits.five_hour)')"
+	assert_contains "idle session still shows the newer weekly reading" "$(plain_line 3)" " 26%"
+	assert_eq "dropped lapsed window keeps received_at" "$((t - 600))" "$(snapshot_field sess-base .received_at)"
+	assert_eq "dropped lapsed window stays in the snapshot" 90 "$(snapshot_field sess-base .five_hour.used_percentage)"
+	assert_empty_stderr "dropped lapsed window"
+}
+
+case_limits_lone_session_shows_its_dropped_window_as_reset() {
+	local t week weekly_only run
+	t=$(now)
+	week=$((t + 86400))
+	write_stamped_snapshot sess-base $((t - 600)) 5000 90 "$((t - 100))" 7 "$week"
+	weekly_only="$(api_payload 6000 90 "$((t - 100))" 9 "$week" | jq -c 'del(.rate_limits.five_hour)')"
+	for run in first second; do
+		run_sl "$weekly_only"
+		assert_contains "$run run: dropped rolling shows 0%" "$(plain_line 2)" "  0%"
+		assert_contains "$run run: dropped rolling reset cell" "$(plain_line 2)" "--:--"
+		assert_not_contains "$run run: dropped rolling is not n/a" "$(plain_line 2)" "n/a"
+		assert_contains "$run run: weekly stays live" "$(plain_line 3)" "  9%"
+		assert_empty_stderr "$run run: lone dropped window"
+		assert_aligned "$run run: lone dropped window"
+	done
+}
+
+case_limits_new_window_replaces_the_lapsed_one() {
+	local t reset
+	t=$(now)
+	reset=$((t + 3600))
+	write_stamped_snapshot sess-base $((t - 600)) 5000 90 "$((t - 100))"
+	run_sl "$(api_payload 6000 12 "$reset")"
+	assert_eq "snapshot holds the payload's new window" "12 $reset" \
+		"$(snapshot_field sess-base '"\(.five_hour.used_percentage) \(.five_hour.resets_at)"')"
+}
+
+case_limits_dropped_live_window_is_not_kept() {
+	local t week
+	t=$(now)
+	week=$((t + 86400))
+	write_stamped_snapshot sess-base $((t - 600)) 5000 90 "$((t + 3600))" 7 "$week"
+	run_sl "$(api_payload 5000 90 "$((t + 3600))" 7 "$week" | jq -c 'del(.rate_limits.five_hour)')"
+	assert_eq "dropped live window leaves the snapshot" null "$(snapshot_field sess-base .five_hour)"
+	assert_stamped_since "dropped live window" sess-base "$t"
+}
+
+case_limits_run_without_rate_limits_keeps_the_snapshot() {
+	local t week saved
+	t=$(now)
+	week=$((t + 86400))
+	write_stamped_snapshot sess-base $((t - 600)) 5000 90 "$((t - 100))" 7 "$week"
+	saved="$(cat "$CACHE/sess-base.limits.json")"
+	run_sl "$(payload)"
+	assert_eq "snapshot is untouched" "$saved" "$(cat "$CACHE/sess-base.limits.json")"
+	assert_contains "weekly still comes from the snapshot" "$(plain_line 3)" "  7%"
+	assert_empty_stderr "run without rate limits"
+}
+
+case_limits_session_without_an_api_response_is_not_fresh() {
+	local t reset
+	t=$(now)
+	reset=$((t + 3600))
+	write_stamped_snapshot sess-other $((t - 300)) 1 26 "$reset"
+	run_sl "$(api_payload 0 90 "$reset")"
+	assert_contains "new session: carried-over limits lose" "$(plain_line 2)" " 26%"
+	assert_eq "new session: received_at" 0 "$(snapshot_field sess-base .received_at)"
+	write_stamped_snapshot sess-base $((t - 600)) 5000 7 "$reset"
+	run_sl "$(api_payload 0 90 "$reset")"
+	assert_contains "previous snapshot: carried-over limits lose" "$(plain_line 2)" " 26%"
+	assert_eq "previous snapshot: received_at" 0 "$(snapshot_field sess-base .received_at)"
+	run_sl "$(api_payload 0 90 "$reset" | jq -c 'del(.session_id)')"
+	assert_contains "no session_id: carried-over limits lose" "$(plain_line 2)" " 26%"
+	assert_empty_stderr "no API response yet"
+}
+
+case_limits_payload_without_api_time_is_stamped_now() {
+	local t
+	t=$(now)
+	run_sl "$(limits_payload 12 "$((t + 3600))")"
+	assert_stamped_since "payload without total_api_duration_ms" sess-base "$t"
+}
+
+case_limits_payload_without_session_id_counts_as_received_now() {
+	local t reset
+	t=$(now)
+	reset=$((t + 3600))
+	write_stamped_snapshot sess-other $((t - 60)) 1 100 "$reset"
+	run_sl "$(limits_payload 52 "$reset" | jq -c 'del(.session_id)')"
+	assert_contains "no session_id: payload is the newest reading" "$(plain_line 2)" " 52%"
+	assert_eq "no session_id: nothing is written" "sess-other.limits.json" "$(ls -A "$CACHE")"
+	assert_empty_stderr "no session_id"
+}
+
+case_limits_corrupt_own_snapshot_is_replaced() {
+	local t damaged utf8
+	t=$(now)
+	utf8="$(utf8_locale)" # BSD tr rejects invalid UTF-8 only under a UTF-8 locale
+	for damaged in '{"five_hour":' '{"five_hour":\0\0' '{"five_hour":\0377\0376'; do
+		printf '%b' "$damaged" >"$CACHE/sess-base.limits.json"
+		LC_ALL="$utf8" run_sl "$(api_payload 5000 12 "$((t + 3600))")"
+		assert_contains "corrupt own snapshot $damaged" "$(plain_line 2)" " 12%"
+		assert_stamped_since "corrupt own snapshot $damaged" sess-base "$t"
+		assert_empty_stderr "corrupt own snapshot $damaged"
+	done
 }
 
 case_limits_writes_session_snapshot() {
@@ -177,14 +401,17 @@ case_limits_payload_beats_lapsed_cache() {
 }
 
 case_limits_corrupt_cache_file() {
-	local reset clean
-	reset=$(($(now) + 3600))
-	write_snapshot sess-good 26 "$reset"
-	run_sl "$(limits_payload 7 "$reset")"
+	local t reset clean
+	t=$(now)
+	reset=$((t + 3600))
+	write_stamped_snapshot sess-base $((t - 600)) 5000 7 "$reset"
+	write_stamped_snapshot sess-usable $((t - 300)) 1 26 "$reset" # must sort directly after sess-truncated
+	run_sl "$(api_payload 5000 7 "$reset")"
 	clean="$OUT"
+	assert_contains "healthy snapshot beats the idle payload" "$(plain_line 2)" " 26%"
 	printf '{"five_hour":{"used_perc' >"$CACHE/sess-truncated.limits.json"
 	printf '5\n"text"\n[]\n{"five_hour":3}\n' >"$CACHE/sess-wrong-shape.limits.json"
-	run_sl "$(limits_payload 7 "$reset")"
+	run_sl "$(api_payload 5000 7 "$reset")"
 	assert_eq "corrupt files leave output unchanged" "$clean" "$OUT"
 	assert_empty_stderr "corrupt files"
 }
@@ -347,6 +574,46 @@ case_pr_survives_branch_truncation() {
 	assert_contains "long folder is truncated" "$(plain_line 1)" "…"
 	assert_contains "pr survives truncation" "$(plain_line 1)" " #42 ✓"
 	assert_aligned "long folder with pr"
+}
+
+# --- cases: context meter ---------------------------------------------------
+ctx_payload() { # $1 JSON object deep-merged over BASE_PAYLOAD's context_window
+	payload "$(jq -cn --argjson c "$1" '{context_window: $c}')"
+}
+
+case_ctx_is_a_share_of_the_full_window() {
+	run_sl "$(ctx_payload '{"total_input_tokens":90857,"context_window_size":1000000,"used_percentage":23}')"
+	assert_contains "full window share" "$(plain_line 2)" "  9% /1M"
+	assert_not_contains "used_percentage is ignored" "$(plain_line 2)" "23%"
+	assert_contains "window label is muted" "$(raw_line 2)" "${C_LABEL}/1M"
+	assert_empty_stderr "full window share"
+	assert_aligned "full window share"
+}
+
+case_ctx_window_labels() {
+	local pair
+	for pair in '200000 /200k' '262144 /262k' '1000000 /1M' '1048576 /1M' '1500000 /1.5M' '2000000 /2M'; do
+		run_sl "$(ctx_payload "{\"context_window_size\":${pair% *}}")"
+		assert_contains "label for ${pair% *}" "$(plain_line 2)" "% ${pair#* } "
+		assert_aligned "label for ${pair% *}"
+	done
+}
+
+case_ctx_colour_follows_the_full_window() {
+	run_sl "$(ctx_payload '{"total_input_tokens":80000,"context_window_size":1000000,"used_percentage":90}')"
+	assert_contains "8% of the full window is green" "$(raw_line 2)" "$(gradient_worse 8 40 65)  8%"
+	run_sl "$(ctx_payload '{"total_input_tokens":140000,"context_window_size":200000,"used_percentage":10}')"
+	assert_contains "70% of the full window is red" "$(raw_line 2)" "$(gradient_worse 70 40 65) 70%"
+}
+
+case_ctx_unavailable_without_token_counts() {
+	local variant
+	for variant in '{"total_input_tokens":0}' '{"total_input_tokens":null}' '{"context_window_size":0}' '{"context_window_size":null}'; do
+		run_sl "$(ctx_payload "$variant")"
+		assert_contains "ctx n/a for $variant" "$(plain_line 2)" "ctx     n/a"
+		assert_empty_stderr "ctx n/a for $variant"
+		assert_aligned "ctx n/a for $variant"
+	done
 }
 
 # --- cases: runner ----------------------------------------------------------

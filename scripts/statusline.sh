@@ -29,22 +29,46 @@ LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 
 # Claude Code builds `rate_limits` from this session's own last API response, so an idle session
 # shows frozen numbers while other sessions keep spending. Each run therefore saves its snapshot to
-# the cache dir and merges everyone's: the newest window wins and, within it, the highest usage
-# (usage only grows inside a window). Best-effort throughout: any failure degrades to the payload.
+# the cache dir and merges everyone's: the newest window wins and, within it, the latest received
+# reading, because usage can be reset without `resets_at` changing. File age cannot stand in for
+# `received_at`: idle sessions rewrite their snapshot on every run. Best-effort throughout: any
+# failure degrades to the payload.
+PAYLOAD_RECEIVED_AT="$NOW" # stands when no stamp can be computed
+
+# `received_at` is now when the windows or the session's total API time differ from its previous
+# snapshot, and otherwise stays. It is 0 (age unknown) while that total is exactly 0, as any limits
+# are then carried over from before the session's first API response, and for unchanged windows of
+# an unstamped snapshot. Claude Code drops a lapsed window from the payload; keeping it from the
+# previous snapshot stops the drop from counting as a new reading and still shows it as reset.
 limits_save() {
-     local sid tmp
+     local sid file=/dev/null tmp at snapshot
      sid="$(j '.session_id // empty')"
      sid="${sid//[^A-Za-z0-9_-]/_}"
+     [ -n "$sid" ] && file="$CACHE_DIR/$sid.limits.json"
+     # NUL bytes are stripped because bash 4.4+ warns about them in a command substitution; in the C
+     # locale, because BSD `tr` otherwise rejects invalid UTF-8 on stderr.
+     read -r at snapshot <<<"$(printf '%s' "$JSON" | jq -r --argjson now "$NOW" --arg prev "$(cat "$file" 2>/dev/null | LC_ALL=C tr -d '\000')" '
+          (.cost.total_api_duration_ms? // null) as $api
+          | ([ $prev | fromjson? | select(type == "object") ] | first) as $old
+          | (.rate_limits // {}) | {five_hour, seven_day}
+          | with_entries(select(.value | type == "object"))
+          | map_values({used_percentage, resets_at})
+          | select(length > 0)
+          | (($old // {}) | {five_hour, seven_day}
+             | with_entries(select((.value | objects | .resets_at | numbers) <= $now))) + .
+          | (if $api == 0 then 0
+             elif $old == null or ($old | del(.api_ms, .received_at)) != . then $now
+             elif ($old.received_at | type) != "number" then 0
+             elif $old.api_ms != $api then $now
+             else $old.received_at end) as $at
+          | "\($at) \(. + {api_ms: $api, received_at: $at} | tojson)"' 2>/dev/null)"
+     [ -n "$snapshot" ] || return 0
+     PAYLOAD_RECEIVED_AT="$at"
      [ -n "$sid" ] || return 0
      {
           mkdir -p "$CACHE_DIR" || return 0
           tmp="$(mktemp "$CACHE_DIR/.limits.XXXXXX")" || return 0
-          printf '%s' "$JSON" | jq -c '
-               (.rate_limits // {}) | {five_hour, seven_day}
-               | with_entries(select(.value | type == "object"))
-               | map_values({used_percentage, resets_at})
-               | select(length > 0)' >"$tmp"
-          if [ -s "$tmp" ]; then mv -f "$tmp" "$CACHE_DIR/$sid.limits.json"; else rm -f "$tmp"; fi
+          if printf '%s\n' "$snapshot" >"$tmp"; then mv -f "$tmp" "$file"; else rm -f "$tmp"; fi
      } 2>/dev/null
      return 0
 }
@@ -61,21 +85,21 @@ limits_prune() {
 # truncated file cannot swallow its neighbour's line; unparsable lines are skipped.
 limits_merge() {
      awk 1 "$CACHE_DIR"/*.limits.json 2>/dev/null |
-          jq -nRr --argjson now "$NOW" --arg cur "$JSON" '
-               def entries($k): [ .[] | .[$k]? | select(type == "object")
+          jq -nRr --argjson now "$NOW" --argjson at "$PAYLOAD_RECEIVED_AT" --arg cur "$JSON" '
+               def entries($k): [ .[] | ((.received_at | numbers) // 0) as $at | .[$k]? | select(type == "object")
                     | select((.used_percentage | type) == "number" and (.resets_at | type) == "number")
-                    | {p: (.used_percentage | floor), r: (.resets_at | floor)} ];
+                    | {p: (.used_percentage | floor), r: (.resets_at | floor), at: $at} ];
                def merged($k):
                     entries($k) as $all
                     | if ($all | length) == 0 then "absent 0 0"
                       else ($all | map(select(.r > $now))) as $live
                            | if ($live | length) == 0 then "lapsed 0 0"
                              else ($live | max_by(.r) | .r) as $r
-                                  | "ok \($live | map(select(.r == $r) | .p) | max) \($r)"
+                                  | "ok \($live | map(select(.r == $r)) | max_by([.at, .p]) | .p) \($r)"
                              end
                       end;
                [ inputs | fromjson? | select(type == "object") ]
-                    + [ ($cur | fromjson? | .rate_limits? | select(type == "object")) ]
+                    + [ ($cur | fromjson? | .rate_limits? | select(type == "object") | .received_at = $at) ]
                | "\(merged("five_hour")) \(merged("seven_day"))"' 2>/dev/null
 }
 
@@ -150,7 +174,10 @@ if [ -n "$PR_REF" ]; then
      PR_SEG=" ${C_VAL}${PR_REF}${PR_MARK:+ }${PR_MARK}${RESET}"
 fi
 
-CTX_PCT="$(j '(.context_window.used_percentage // empty) | select(. != null) | floor')"
+# Share of the model's full window; `used_percentage` is not read.
+read -r CTX_PCT CTX_WINDOW <<<"$(j '(.context_window.total_input_tokens | numbers | select(. > 0)) as $t
+     | (.context_window.context_window_size | numbers | select(. > 0)) as $w
+     | "\($t * 100 / $w | floor) \($w | floor)"')"
 
 CACHE_PCT="$(j '
  (.context_window.current_usage) as $u
@@ -174,12 +201,12 @@ TOTAL_OUT="$(j '.context_window.total_output_tokens // empty')"
 LBLW=8
 GUT="   "
 METER_W=15 # mseg: 10-dot bar + space + 4-wide percentage
-COL_W=20   # visible width of every left-column value: a meter plus room for " ◷NNm"
+COL_W=21   # visible width of every left-column value: a meter plus room for " /200k" or " ◷NNm"
 
 # Spaces completing a left-column value that already shows $1 visible characters.
 col_pad() { printf '%*s' "$((COL_W > $1 ? COL_W - $1 : 0))" ''; }
 
-# Prompt-cache countdown cell " ◷NNm" (exactly COL_W - METER_W visible chars) while the cache is
+# Prompt-cache countdown cell " ◷NNm" (padded to COL_W - METER_W visible chars) while the cache is
 # warm; nothing otherwise. Red once 20% of the TTL is left (60 s when the TTL is not 5m/1h).
 cache_countdown() {
      local expires ttl ttl_s left txt color
@@ -190,7 +217,7 @@ cache_countdown() {
      [ "$left" -gt 0 ] || return 0
      ttl="$(j '.prompt_cache.ttl // empty')"
      case "$ttl" in 5m) ttl_s=300 ;; 1h) ttl_s=3600 ;; *) ttl_s=0 ;; esac
-     # Whole minutes up to 99m, then whole hours: the cell is only COL_W - METER_W wide.
+     # Whole minutes up to 99m, then whole hours, keeping the text within three characters.
      if [ "$left" -lt 60 ]; then
              txt='<1m'
      elif [ "$left" -le $((99 * 60)) ]; then
@@ -230,7 +257,8 @@ line1="${line1}${GUT}$(printf '%s%-*s%s%s%s%s' "$C_LABEL" "$LBLW" 'dir' "$RESET"
 
 # Left column: ctx (row A) + cache (row B).
 if [ -n "$CTX_PCT" ]; then
-     left_a="$(mseg 'ctx' "$CTX_PCT" "$(gradient_worse "$CTX_PCT" 40 65)")$(col_pad "$METER_W")"
+     CTX_LABEL="/$(fmt_window "$CTX_WINDOW")"
+     left_a="$(mseg 'ctx' "$CTX_PCT" "$(gradient_worse "$CTX_PCT" 40 65)") ${C_LABEL}${CTX_LABEL}${RESET}$(col_pad "$((METER_W + 1 + ${#CTX_LABEL}))")"
 else
      left_a="$(mseg_na 'ctx')"
 fi
@@ -264,7 +292,8 @@ fi
 line2="${left_a}${GUT}${right_a}"
 line3="${left_b}${GUT}${right_b}"
 
-# Line 4: session diff size (+added/-removed) + cumulative tokens (right column).
+# Line 4: session diff size (+added/-removed) + current-context input and latest-response output
+# tokens (right column).
 # Left-column value is padded to COL_W visible chars, matching the meter rows, so the
 # right-column GUT lands in the same place as the dir/rolling/week rows above it.
 LINES_PLAIN="+${LINES_ADDED} -${LINES_REMOVED}"
