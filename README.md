@@ -107,9 +107,12 @@ Claude Code builds the rate-limit numbers from each session's own last API respo
 that is idle would show frozen usage while other sessions keep spending. To keep the rolling and weekly
 meters current, every run also saves its limits to
 `${CLAUDE_CONFIG_DIR:-~/.claude}/statusline-cache/<session-id>.limits.json` (override the directory
-with `CC_STATUSLINE_CACHE_DIR`) and shows the freshest across all sessions: the newest window, and
-within it the highest usage. Once a window has reset and no session has used the new one yet, the meter
-shows 0% with `--:--` (`--- --:--` for the weekly meter) as reset time until fresh data arrives. Snapshots older than 8 days are deleted;
+with `CC_STATUSLINE_CACHE_DIR`) and shows, across all sessions, the newest window and, within it, the
+most recently received reading (readings received in the same second resolve to the higher one), so a
+usage reset shows as soon as any session receives a post-reset response. Between two busy sessions the
+meter can dip briefly when a slower request reports late. Once a window has reset and no session has
+used the new one yet, the meter shows 0% with `--:--` (`--- --:--` for the weekly meter) as reset time
+until fresh data arrives. Snapshots older than 8 days are deleted;
 if the directory is unusable the statusline silently falls back to its own session's numbers.
 `~/.claude/statusline-last-payload.json` is a debugging aid only: nothing reads it back.
 

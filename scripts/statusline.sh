@@ -29,22 +29,38 @@ LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 
 # Claude Code builds `rate_limits` from this session's own last API response, so an idle session
 # shows frozen numbers while other sessions keep spending. Each run therefore saves its snapshot to
-# the cache dir and merges everyone's: the newest window wins and, within it, the highest usage
-# (usage only grows inside a window). Best-effort throughout: any failure degrades to the payload.
+# the cache dir and merges everyone's: the newest window wins and, within it, the latest received
+# reading, because usage can be reset without `resets_at` changing. File age cannot stand in for
+# `received_at`: idle sessions rewrite their snapshot on every run. Best-effort throughout: any
+# failure degrades to the payload.
+PAYLOAD_RECEIVED_AT="$NOW" # stands when no stamp can be tracked
+
+# `received_at` moves only when the windows or the session's total API time differ from its previous
+# snapshot. A previous snapshot without a stamp and with the same windows gets 0: its age is unknown.
 limits_save() {
-     local sid tmp
+     local sid file tmp at snapshot
      sid="$(j '.session_id // empty')"
      sid="${sid//[^A-Za-z0-9_-]/_}"
      [ -n "$sid" ] || return 0
+     file="$CACHE_DIR/$sid.limits.json"
+     read -r at snapshot <<<"$(printf '%s' "$JSON" | jq -r --argjson now "$NOW" --arg prev "$(cat "$file" 2>/dev/null)" '
+          (.cost.total_api_duration_ms? // null) as $api
+          | (.rate_limits // {}) | {five_hour, seven_day}
+          | with_entries(select(.value | type == "object"))
+          | map_values({used_percentage, resets_at})
+          | select(length > 0)
+          | ([ $prev | fromjson? | select(type == "object") ] | first) as $old
+          | (if $old == null or ($old | del(.api_ms, .received_at)) != . then $now
+             elif ($old.received_at | type) != "number" then 0
+             elif $old.api_ms != $api then $now
+             else $old.received_at end) as $at
+          | "\($at) \(. + {api_ms: $api, received_at: $at} | tojson)"' 2>/dev/null)"
+     [ -n "$snapshot" ] || return 0
+     PAYLOAD_RECEIVED_AT="$at"
      {
           mkdir -p "$CACHE_DIR" || return 0
           tmp="$(mktemp "$CACHE_DIR/.limits.XXXXXX")" || return 0
-          printf '%s' "$JSON" | jq -c '
-               (.rate_limits // {}) | {five_hour, seven_day}
-               | with_entries(select(.value | type == "object"))
-               | map_values({used_percentage, resets_at})
-               | select(length > 0)' >"$tmp"
-          if [ -s "$tmp" ]; then mv -f "$tmp" "$CACHE_DIR/$sid.limits.json"; else rm -f "$tmp"; fi
+          if printf '%s\n' "$snapshot" >"$tmp"; then mv -f "$tmp" "$file"; else rm -f "$tmp"; fi
      } 2>/dev/null
      return 0
 }
@@ -61,21 +77,21 @@ limits_prune() {
 # truncated file cannot swallow its neighbour's line; unparsable lines are skipped.
 limits_merge() {
      awk 1 "$CACHE_DIR"/*.limits.json 2>/dev/null |
-          jq -nRr --argjson now "$NOW" --arg cur "$JSON" '
-               def entries($k): [ .[] | .[$k]? | select(type == "object")
+          jq -nRr --argjson now "$NOW" --argjson at "$PAYLOAD_RECEIVED_AT" --arg cur "$JSON" '
+               def entries($k): [ .[] | ((.received_at | numbers) // 0) as $at | .[$k]? | select(type == "object")
                     | select((.used_percentage | type) == "number" and (.resets_at | type) == "number")
-                    | {p: (.used_percentage | floor), r: (.resets_at | floor)} ];
+                    | {p: (.used_percentage | floor), r: (.resets_at | floor), at: $at} ];
                def merged($k):
                     entries($k) as $all
                     | if ($all | length) == 0 then "absent 0 0"
                       else ($all | map(select(.r > $now))) as $live
                            | if ($live | length) == 0 then "lapsed 0 0"
                              else ($live | max_by(.r) | .r) as $r
-                                  | "ok \($live | map(select(.r == $r) | .p) | max) \($r)"
+                                  | "ok \($live | map(select(.r == $r)) | max_by([.at, .p]) | .p) \($r)"
                              end
                       end;
                [ inputs | fromjson? | select(type == "object") ]
-                    + [ ($cur | fromjson? | .rate_limits? | select(type == "object")) ]
+                    + [ ($cur | fromjson? | .rate_limits? | select(type == "object") | .received_at = $at) ]
                | "\(merged("five_hour")) \(merged("seven_day"))"' 2>/dev/null
 }
 
