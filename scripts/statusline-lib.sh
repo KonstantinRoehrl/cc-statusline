@@ -67,6 +67,17 @@ fmt_k() { # $1 integer count
      fi
 }
 
+# Context window size label: 200000 -> 200k, 1048576 -> 1M, 1500000 -> 1.5M (truncated, not rounded).
+fmt_window() { # $1 integer tokens
+     local n=${1:-0} tenth
+     if [ "$n" -ge 1000000 ]; then
+             tenth=".$(((n % 1000000) / 100000))"
+             printf '%d%sM' "$((n / 1000000))" "${tenth%.0}"
+     else
+             printf '%dk' "$((n / 1000))"
+     fi
+}
+
 repeat() { # $1 char  $2 count
      local i out=""
      for ((i = 0; i < $2; i++)); do out+="$1"; done
