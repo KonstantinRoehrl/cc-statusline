@@ -231,6 +231,82 @@ case_limits_old_format_snapshot_is_not_fresh_until_it_changes() {
 	assert_stamped_since "old format, different windows" sess-base "$t"
 }
 
+case_limits_dropped_lapsed_window_is_not_a_new_reading() {
+	local t week
+	t=$(now)
+	week=$((t + 86400))
+	write_stamped_snapshot sess-base $((t - 600)) 5000 90 "$((t - 100))" 7 "$week"
+	write_stamped_snapshot sess-other $((t - 300)) 1 40 "$((t + 3600))" 26 "$week"
+	run_sl "$(api_payload 5000 90 "$((t - 100))" 7 "$week" | jq -c 'del(.rate_limits.five_hour)')"
+	assert_contains "idle session still shows the newer weekly reading" "$(plain_line 3)" " 26%"
+	assert_eq "dropped lapsed window keeps received_at" "$((t - 600))" "$(snapshot_field sess-base .received_at)"
+	assert_eq "dropped lapsed window stays in the snapshot" 90 "$(snapshot_field sess-base .five_hour.used_percentage)"
+	assert_empty_stderr "dropped lapsed window"
+}
+
+case_limits_lone_session_shows_its_dropped_window_as_reset() {
+	local t week weekly_only run
+	t=$(now)
+	week=$((t + 86400))
+	write_stamped_snapshot sess-base $((t - 600)) 5000 90 "$((t - 100))" 7 "$week"
+	weekly_only="$(api_payload 6000 90 "$((t - 100))" 9 "$week" | jq -c 'del(.rate_limits.five_hour)')"
+	for run in first second; do
+		run_sl "$weekly_only"
+		assert_contains "$run run: dropped rolling shows 0%" "$(plain_line 2)" "  0%"
+		assert_contains "$run run: dropped rolling reset cell" "$(plain_line 2)" "--:--"
+		assert_not_contains "$run run: dropped rolling is not n/a" "$(plain_line 2)" "n/a"
+		assert_contains "$run run: weekly stays live" "$(plain_line 3)" "  9%"
+		assert_empty_stderr "$run run: lone dropped window"
+		assert_aligned "$run run: lone dropped window"
+	done
+}
+
+case_limits_dropped_live_window_is_not_kept() {
+	local t week
+	t=$(now)
+	week=$((t + 86400))
+	write_stamped_snapshot sess-base $((t - 600)) 5000 90 "$((t + 3600))" 7 "$week"
+	run_sl "$(api_payload 5000 90 "$((t + 3600))" 7 "$week" | jq -c 'del(.rate_limits.five_hour)')"
+	assert_eq "dropped live window leaves the snapshot" null "$(snapshot_field sess-base .five_hour)"
+	assert_stamped_since "dropped live window" sess-base "$t"
+}
+
+case_limits_run_without_rate_limits_keeps_the_snapshot() {
+	local t week saved
+	t=$(now)
+	week=$((t + 86400))
+	write_stamped_snapshot sess-base $((t - 600)) 5000 90 "$((t - 100))" 7 "$week"
+	saved="$(cat "$CACHE/sess-base.limits.json")"
+	run_sl "$(payload)"
+	assert_eq "snapshot is untouched" "$saved" "$(cat "$CACHE/sess-base.limits.json")"
+	assert_contains "weekly still comes from the snapshot" "$(plain_line 3)" "  7%"
+	assert_empty_stderr "run without rate limits"
+}
+
+case_limits_session_without_an_api_response_is_not_fresh() {
+	local t reset
+	t=$(now)
+	reset=$((t + 3600))
+	write_stamped_snapshot sess-other $((t - 300)) 1 26 "$reset"
+	run_sl "$(api_payload 0 90 "$reset")"
+	assert_contains "new session: carried-over limits lose" "$(plain_line 2)" " 26%"
+	assert_eq "new session: received_at" 0 "$(snapshot_field sess-base .received_at)"
+	write_stamped_snapshot sess-base $((t - 600)) 5000 7 "$reset"
+	run_sl "$(api_payload 0 90 "$reset")"
+	assert_contains "previous snapshot: carried-over limits lose" "$(plain_line 2)" " 26%"
+	assert_eq "previous snapshot: received_at" 0 "$(snapshot_field sess-base .received_at)"
+	run_sl "$(api_payload 0 90 "$reset" | jq -c 'del(.session_id)')"
+	assert_contains "no session_id: carried-over limits lose" "$(plain_line 2)" " 26%"
+	assert_empty_stderr "no API response yet"
+}
+
+case_limits_payload_without_api_time_is_stamped_now() {
+	local t
+	t=$(now)
+	run_sl "$(limits_payload 12 "$((t + 3600))")"
+	assert_stamped_since "payload without total_api_duration_ms" sess-base "$t"
+}
+
 case_limits_payload_without_session_id_counts_as_received_now() {
 	local t reset
 	t=$(now)
@@ -242,13 +318,15 @@ case_limits_payload_without_session_id_counts_as_received_now() {
 }
 
 case_limits_corrupt_own_snapshot_is_replaced() {
-	local t
+	local t damaged
 	t=$(now)
-	printf '{"five_hour":' >"$CACHE/sess-base.limits.json"
-	run_sl "$(api_payload 5000 12 "$((t + 3600))")"
-	assert_contains "corrupt own snapshot" "$(plain_line 2)" " 12%"
-	assert_stamped_since "corrupt own snapshot" sess-base "$t"
-	assert_empty_stderr "corrupt own snapshot"
+	for damaged in '{"five_hour":' '{"five_hour":\0\0'; do
+		printf '%b' "$damaged" >"$CACHE/sess-base.limits.json"
+		run_sl "$(api_payload 5000 12 "$((t + 3600))")"
+		assert_contains "corrupt own snapshot $damaged" "$(plain_line 2)" " 12%"
+		assert_stamped_since "corrupt own snapshot $damaged" sess-base "$t"
+		assert_empty_stderr "corrupt own snapshot $damaged"
+	done
 }
 
 case_limits_writes_session_snapshot() {
@@ -298,14 +376,17 @@ case_limits_payload_beats_lapsed_cache() {
 }
 
 case_limits_corrupt_cache_file() {
-	local reset clean
-	reset=$(($(now) + 3600))
-	write_snapshot sess-good 26 "$reset"
-	run_sl "$(limits_payload 7 "$reset")"
+	local t reset clean
+	t=$(now)
+	reset=$((t + 3600))
+	write_stamped_snapshot sess-base $((t - 600)) 5000 7 "$reset"
+	write_stamped_snapshot sess-good $((t - 300)) 1 26 "$reset"
+	run_sl "$(api_payload 5000 7 "$reset")"
 	clean="$OUT"
+	assert_contains "healthy snapshot beats the idle payload" "$(plain_line 2)" " 26%"
 	printf '{"five_hour":{"used_perc' >"$CACHE/sess-truncated.limits.json"
 	printf '5\n"text"\n[]\n{"five_hour":3}\n' >"$CACHE/sess-wrong-shape.limits.json"
-	run_sl "$(limits_payload 7 "$reset")"
+	run_sl "$(api_payload 5000 7 "$reset")"
 	assert_eq "corrupt files leave output unchanged" "$clean" "$OUT"
 	assert_empty_stderr "corrupt files"
 }

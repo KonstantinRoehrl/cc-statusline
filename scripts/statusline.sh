@@ -33,30 +33,37 @@ LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 # reading, because usage can be reset without `resets_at` changing. File age cannot stand in for
 # `received_at`: idle sessions rewrite their snapshot on every run. Best-effort throughout: any
 # failure degrades to the payload.
-PAYLOAD_RECEIVED_AT="$NOW" # stands when no stamp can be tracked
+PAYLOAD_RECEIVED_AT="$NOW" # stands when no stamp can be computed
 
-# `received_at` moves only when the windows or the session's total API time differ from its previous
-# snapshot. A previous snapshot without a stamp and with the same windows gets 0: its age is unknown.
+# `received_at` is now when the windows or the session's total API time differ from its previous
+# snapshot, and otherwise stays. It is 0 (age unknown) while that total is exactly 0, as any limits
+# are then carried over from before the session's first API response, and for unchanged windows of
+# an unstamped snapshot. Claude Code drops a lapsed window from the payload; keeping it from the
+# previous snapshot stops the drop from counting as a new reading and still shows it as reset.
 limits_save() {
-     local sid file tmp at snapshot
+     local sid file=/dev/null tmp at snapshot
      sid="$(j '.session_id // empty')"
      sid="${sid//[^A-Za-z0-9_-]/_}"
-     [ -n "$sid" ] || return 0
-     file="$CACHE_DIR/$sid.limits.json"
-     read -r at snapshot <<<"$(printf '%s' "$JSON" | jq -r --argjson now "$NOW" --arg prev "$(cat "$file" 2>/dev/null)" '
+     [ -n "$sid" ] && file="$CACHE_DIR/$sid.limits.json"
+     # NUL bytes are stripped because bash 4.4+ warns about them in a command substitution.
+     read -r at snapshot <<<"$(printf '%s' "$JSON" | jq -r --argjson now "$NOW" --arg prev "$(cat "$file" 2>/dev/null | tr -d '\000')" '
           (.cost.total_api_duration_ms? // null) as $api
+          | ([ $prev | fromjson? | select(type == "object") ] | first) as $old
           | (.rate_limits // {}) | {five_hour, seven_day}
           | with_entries(select(.value | type == "object"))
           | map_values({used_percentage, resets_at})
           | select(length > 0)
-          | ([ $prev | fromjson? | select(type == "object") ] | first) as $old
-          | (if $old == null or ($old | del(.api_ms, .received_at)) != . then $now
+          | (($old // {}) | {five_hour, seven_day}
+             | with_entries(select((.value | objects | .resets_at | numbers) <= $now))) + .
+          | (if $api == 0 then 0
+             elif $old == null or ($old | del(.api_ms, .received_at)) != . then $now
              elif ($old.received_at | type) != "number" then 0
              elif $old.api_ms != $api then $now
              else $old.received_at end) as $at
           | "\($at) \(. + {api_ms: $api, received_at: $at} | tojson)"' 2>/dev/null)"
      [ -n "$snapshot" ] || return 0
      PAYLOAD_RECEIVED_AT="$at"
+     [ -n "$sid" ] || return 0
      {
           mkdir -p "$CACHE_DIR" || return 0
           tmp="$(mktemp "$CACHE_DIR/.limits.XXXXXX")" || return 0
