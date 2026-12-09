@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.0
+
+- feat(statusline): fit the grid to terminal width, gate the usage poll, clean up temp files (#32)
+
 ## 1.1.0
 
 - feat(statusline): add background usage poll, cost estimate, session markers and cold cache state (#30)
