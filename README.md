@@ -1,6 +1,6 @@
 # cc-statusline
 
-A 4-line ANSI dashboard statusline for [Claude Code](https://claude.com/claude-code):
+An ANSI dashboard statusline (4 lines, or 6 rows on a narrow terminal) for [Claude Code](https://claude.com/claude-code):
 
 ```
 model   Sonnet 5 (high)         dir     Programming #42 ✓
@@ -19,8 +19,9 @@ lines   +214 -58                tokens  90.8k in · 12.1k out · ~$1.42
 Meters are dotted bars, gradient-colored by health (green → amber → red as
 usage climbs; the cache-hit meter inverts the scale since higher is better).
 No emojis. Everything comes from the JSON payload Claude Code feeds the
-statusline command on stdin, except that the rolling and weekly meters also use
-account usage the statusline asks the `claude` CLI for (see [How it works](#how-it-works)).
+statusline command on stdin, except that the rolling and weekly meters fall back to
+account usage the statusline asks the `claude` CLI for when no session has reported
+any lately (see [How it works](#how-it-works)).
 
 ## Requirements
 
@@ -67,6 +68,42 @@ place, so the statusline picks up changes without you touching
 `settings.json` again. Start a new session (or run `/statusline`) to pick up
 the initial change.
 
+## Narrow terminals
+
+When Claude Code tells the statusline how wide the terminal is (the `COLUMNS` environment variable), the
+grid is reduced until every line fits in `COLUMNS` minus a margin of 4 columns, the advice of Claude Code's
+documentation, which assumes the `"padding": 0` of the snippet above. Set `CC_STATUSLINE_MARGIN` to a
+number of columns to change the margin, and add the value of a non-zero `statusLine.padding` to it. With
+a terminal wide enough, with `COLUMNS` missing or not a number, or with a margin that leaves no room, the
+grid is printed as shown above.
+
+Reductions happen one at a time, in this order, and a step runs only while a line that is too wide shows
+what the step removes, so a long branch name costs the meters nothing:
+
+1. the `⚡` early-exhaustion warnings
+2. the weekly reset clock, then the rolling reset clock
+3. the session cost, then the tokens cell
+4. the folder and branch text, down to at least 12 characters (the PR number and its marker stay)
+5. the meter bars, from 10 to 5 dots
+
+When the grid still does not fit after that, the statusline stacks into one column of 6 rows: ctx, cache,
+rolling, week, then an identity row (model, folder, branch, PR) and an activity row (lines, tokens, cost).
+A meter without data keeps its row and shows `n/a`. Each row starts from its full content and reduces only
+itself, so a wide row never costs a narrow one anything:
+
+- a meter row loses its warning, then its reset clock (or the `/200k` or countdown cell), then its bar
+  shrinks to 5 dots, then the bar goes, leaving the label and the percentage
+- the identity row loses the PR, the branch, then the effort and the fast marker, then the folder is
+  truncated (down to at least 12 characters), and last the model name
+- the activity row loses the cost, then the tokens
+- a row that is still too wide is cut with a trailing `…`
+
+The weekly meter stays in every layout. Below about 20 columns the output is best effort.
+
+Width counts visible characters: colour and link escapes take none, and the count is the same in a UTF-8
+and in the C locale. `⚡` is drawn two cells wide by many terminals; the margin and the warnings going
+first absorb that.
+
 ## Agent panel rows
 
 The plugin ships a small Claude Code mod that restyles the rows of Claude Code's built-in agent panel,
@@ -100,7 +137,8 @@ Claude Code invokes the configured `statusLine` command on an interval,
 piping a JSON payload (model, effort, workspace, context-window usage,
 rate-limit usage, session cost) to stdin. `scripts/statusline.sh` reads that
 payload with `jq`, computes percentages and reset times, and prints four
-ANSI-colored lines. The last raw payload is cached at
+ANSI-colored lines (six rows when the terminal is too narrow for the grid, see
+[Narrow terminals](#narrow-terminals)). The last raw payload is cached at
 `~/.claude/statusline-last-payload.json` for debugging or discovering new
 fields Claude Code starts sending.
 
@@ -114,17 +152,23 @@ most recently received reading (readings received in the same second resolve to 
 usage reset shows as soon as any of them receives a post-reset reading. Between two busy sessions the
 meter can dip briefly when a slower request reports late. While a window has reset and nothing has
 used the new one yet, the meter shows 0% with `--:--` (`--- --:--` for the weekly meter) as reset time
-until fresh data arrives. Snapshots older than 8 days are deleted;
+until fresh data arrives. Snapshots older than 8 days are deleted, and so is a temp file an
+interrupted run leaves behind once it is 10 minutes old;
 if the directory is unusable the statusline silently falls back to its own session's numbers.
 `~/.claude/statusline-last-payload.json` is a debugging aid only: nothing reads it back.
 
-Sessions only learn about usage from their own requests, so the statusline also asks the `claude` CLI
-for account usage in the background about every 60 s (`scripts/usage-poll.sh`, saved as
-`account-usage.limits.json` in the same directory). The statusline never waits for it. It causes no
-model turn, and the plugin handles no credentials. Each call takes about 2.8 s of wall time and 2.7 s
-of CPU time; at the 60 s interval that CPU time comes to roughly 4.5% of one CPU core while any
-statusline is open. Set `CC_STATUSLINE_USAGE_INTERVAL` to change the interval in seconds, or to `0`
-to turn polling off. A `claude` call is stopped after 30 s
+The meters use what the sessions send. Only when no cached reading, from any session or from the poll,
+is under 60 s old (for example while a script runs headless Claude sessions that report nothing) does
+the statusline ask the `claude` CLI for account usage in the background (`scripts/usage-poll.sh`,
+saved as `account-usage.limits.json` in the same directory). The statusline never waits for it. It
+causes no model turn, and the plugin handles no credentials. A poll stamps its result when it
+finishes, so the worst age of a reading is about the interval plus the statusline's `refreshInterval`
+(about 90 s with the snippet's 30). A run whose payload has no `session_id` is never saved and so
+never suppresses polling. Each call takes about 2.8 s of wall time and 2.7 s of CPU time; at the 60 s
+interval that CPU time comes to roughly 4.5% of one CPU core in the worst case, with no session
+reporting, and falls towards zero while sessions stream. Set `CC_STATUSLINE_USAGE_INTERVAL` to change
+the interval in seconds, or to `0` to turn polling off; it is both the age under which a reading counts
+as fresh and the minimum gap between attempts. A `claude` call is stopped after 30 s
 (`CC_STATUSLINE_USAGE_TIMEOUT`). Failures back off up to 15 minutes, and the meters fall back to the
 sessions' own readings. The request is not a documented Claude Code interface; it was verified on
 Claude Code 2.1.337.
