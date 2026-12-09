@@ -1323,14 +1323,27 @@ case_fit_pr_link_takes_no_room() {
 	assert_eq "a PR link leaves the visible layout as it was" "$plain" "$linked"
 }
 
+line_widths() { printf '%s\n' "$OUT" | strip_ansi | jq -Rs 'split("\n") | map(length) | join(" ")'; } # visible characters of every OUT line
+
 case_fit_width_is_the_same_in_every_locale() {
-	local lc
-	for lc in C "$(utf8_locale)"; do
-		[ -n "$lc" ] || continue
-		FIT_LC_ALL="$lc" FIT_COLUMNS=70 run_sl "$(fit_payload)"
-		assert_le "locale $lc: widest line" 66 "$(widest)"
-		assert_empty_stderr "locale $lc"
+	local cols payload utf8 c_widths utf8_widths c_dots utf8_dots
+	payload="$(fit_payload)"
+	utf8="$(utf8_locale)"
+	for cols in 60 70 76 80; do
+		FIT_LC_ALL=C FIT_COLUMNS="$cols" run_sl "$payload"
+		assert_empty_stderr "C locale, $cols columns"
+		assert_le "C locale, $cols columns: widest line" "$((cols - 4))" "$(widest)"
+		c_widths="$(line_widths)"
+		c_dots="$(dots_in_line 2)"
+		[ -n "$utf8" ] || continue
+		FIT_LC_ALL="$utf8" FIT_COLUMNS="$cols" run_sl "$payload"
+		assert_empty_stderr "$utf8, $cols columns"
+		utf8_widths="$(line_widths)"
+		utf8_dots="$(dots_in_line 2)"
+		assert_eq "$cols columns: line widths under C and $utf8" "$utf8_widths" "$c_widths"
+		assert_eq "$cols columns: meter dots under C and $utf8" "$utf8_dots" "$c_dots"
 	done
+	[ -n "$utf8" ] || echo "SKIP: no UTF-8 locale installed, so the C locale was not compared against one"
 }
 
 # --- cases: stacked layout --------------------------------------------------
