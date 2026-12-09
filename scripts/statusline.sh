@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Claude Code statusline — 4-line dashboard, strict two-column grid.
-# Reads the statusline JSON payload on stdin and prints four ANSI-colored lines:
+# Reads the statusline JSON payload on stdin and prints four ANSI-colored lines, reduced step by
+# step to fit the terminal's width when COLUMNS says how wide it is (see fit_grid):
 #   left column        right column
 #   1) model + effort  | folder · git branch
 #   2) ctx meter        | rolling (5h) meter + reset clock
@@ -22,6 +23,11 @@ CACHE_DIR="${CC_STATUSLINE_CACHE_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/status
 # a write that takes milliseconds, or to the usage poll, whose heartbeat keeps its own fresh.
 LIMITS_SNAPSHOT_MAX_MIN=11520
 LIMITS_TMP_MAX_MIN=10
+# Width fitting (see fit_grid): columns kept free beside the terminal's width, the meter dots and the
+# folder-and-branch characters of the full grid and of its narrowest.
+FIT_MARGIN_DEFAULT=4
+BAR_W_DEFAULT=10 BAR_W_NARROW=5
+DIR_TEXT_DEFAULT=40 DIR_TEXT_WORKTREE=38 DIR_TEXT_MIN=12
 
 # --- jq helper -------------------------------------------------------------
 j() { printf '%s' "$JSON" | jq -r "$1" 2>/dev/null; }
@@ -167,8 +173,14 @@ burn_rate_warning() { # $1 pct(0-100)  $2 resets_at(epoch)  $3 window_len(sec)  
 }
 
 # --- gather fields ---------------------------------------------------------
+# Everything that starts a process (jq, the branch lookup, the clock formatters, the cache countdown
+# and the burn-rate warnings) runs here, once. render_grid below only assembles these values.
 MODEL="$(j '.model.display_name // "Claude"')"
 EFFORT="$(j '.effort.level // empty')"
+MODEL_TXT="$MODEL"
+[ -n "$EFFORT" ] && MODEL_TXT="$MODEL ($EFFORT)"
+FAST_MARK="" FAST_W=0
+if [ "$(j '.fast_mode == true')" = true ]; then FAST_MARK=" »" FAST_W=2; fi
 
 CWD="$(j '.workspace.current_dir // .cwd // empty')"
 BRANCH=""
@@ -177,14 +189,12 @@ if [ -n "$CWD" ]; then
 fi
 FOLDER="${CWD##*/}"
 if [ -n "$BRANCH" ]; then
-     DIRBRANCH="${FOLDER} · ${BRANCH}"
+     DIR_FULL="${FOLDER} · ${BRANCH}"
 else
-     DIRBRANCH="${FOLDER}"
+     DIR_FULL="${FOLDER}"
 fi
-WT_MARK="" DIR_MAX=40
-if [ -n "$(j '.workspace.git_worktree | strings')" ]; then WT_MARK="⑂ " DIR_MAX=38; fi
-if [ "${#DIRBRANCH}" -gt "$DIR_MAX" ]; then DIRBRANCH="${DIRBRANCH:0:DIR_MAX-1}…"; fi
-DIRBRANCH="${WT_MARK}${DIRBRANCH}"
+WT_MARK="" DIR_TEXT_MAX=$DIR_TEXT_DEFAULT
+if [ -n "$(j '.workspace.git_worktree | strings')" ]; then WT_MARK="⑂ " DIR_TEXT_MAX=$DIR_TEXT_WORKTREE; fi
 
 # PR segment ("#42 ✓"), appended after the truncated folder · branch so it is never cut off.
 # Claude Code sends `pr` only while an open PR exists; `kind: "mr"` marks a GitLab merge request.
@@ -238,23 +248,15 @@ COST="$(j '.cost.total_cost_usd | numbers')"
 
 LBLW=8
 GUT="   "
-METER_W=15 # mseg: 10-dot bar + space + 4-wide percentage
-COL_W=21   # visible width of every left-column value: a meter plus room for " /200k" or " ◷NNm"
-
-# Spaces completing a left-column value that already shows $1 visible characters.
-col_pad() { printf '%*s' "$((COL_W > $1 ? COL_W - $1 : 0))" ''; }
-
-# Prompt-cache cell " ◷<text>", padded to COL_W - METER_W visible chars.
-cache_cell() { # $1 color  $2 text
-     printf ' %s◷%s%s%s' "$1" "$2" "$RESET" "$(col_pad "$((METER_W + 2 + ${#2}))")"
-}
 
 # " ◷cold" in red once the cache has expired, the countdown " ◷NNm" while it is warm, nothing
 # otherwise. The countdown turns red once 20% of the TTL is left (60 s when the TTL is not 5m/1h).
+# Sets CACHE_TXT and CACHE_TXT_COLOR.
 cache_countdown() {
-     local expires ttl ttl_s left txt color
+     local expires ttl ttl_s left
+     CACHE_TXT="" CACHE_TXT_COLOR=""
      if [ -n "$CACHE_COLD" ]; then
-          cache_cell "$C_RED" cold
+          CACHE_TXT=cold CACHE_TXT_COLOR="$C_RED"
           return 0
      fi
      expires="$(j '(.prompt_cache // empty) | select(type == "object" and .warm == true and .caching_observed != false)
@@ -266,28 +268,83 @@ cache_countdown() {
      case "$ttl" in 5m) ttl_s=300 ;; 1h) ttl_s=3600 ;; *) ttl_s=0 ;; esac
      # Whole minutes up to 99m, then whole hours, keeping the text within three characters.
      if [ "$left" -lt 60 ]; then
-             txt='<1m'
+             CACHE_TXT='<1m'
      elif [ "$left" -le $((99 * 60)) ]; then
-             txt="$(((left + 59) / 60))m"
+             CACHE_TXT="$(((left + 59) / 60))m"
      else
-             txt="$(((left + 3599) / 3600))h"
+             CACHE_TXT="$(((left + 3599) / 3600))h"
      fi
-     color="$C_LABEL"
+     CACHE_TXT_COLOR="$C_LABEL"
      if [ "$ttl_s" -gt 0 ]; then
-             [ $((left * 5)) -le "$ttl_s" ] && color="$C_RED"
+             [ $((left * 5)) -le "$ttl_s" ] && CACHE_TXT_COLOR="$C_RED"
      else
-             [ "$left" -le 60 ] && color="$C_RED"
+             [ "$left" -le 60 ] && CACHE_TXT_COLOR="$C_RED"
      fi
-     cache_cell "$color" "$txt"
+     return 0
+}
+
+CTX_COLOR="" CTX_LABEL=""
+if [ -n "$CTX_PCT" ]; then
+     CTX_COLOR="$(gradient_worse "$CTX_PCT" 40 65)"
+     CTX_LABEL="/$(fmt_window "$CTX_WINDOW")"
+fi
+CACHE_COLOR="" CACHE_TXT="" CACHE_TXT_COLOR=""
+if [ -n "$CACHE_PCT" ]; then
+     if [ -n "$CACHE_COLD" ]; then CACHE_COLOR="$C_LABEL"; else CACHE_COLOR="$(gradient_better "$CACHE_PCT" 70 40)"; fi
+     cache_countdown
+fi
+
+# Rolling shows a wall-clock reset time (e.g. 10:50) behind a "↻" glyph, since a
+# session-length countdown is less useful than knowing when the window reopens.
+FH_COLOR="" FH_RESET_COLOR="" FH_CLOCK="" FH_WARN=""
+if [ -n "$FH_PCT" ]; then
+     FH_COLOR="$(gradient_worse "$FH_PCT" 60 85)"
+     FH_RESET_COLOR="$C_CYAN"; [ "$FH_PCT" -gt 85 ] && FH_RESET_COLOR="$C_RED"
+     FH_WARN="$(burn_rate_warning "$FH_PCT" "$FH_RESETS_AT" 18000 fmt_clock)"
+     FH_CLOCK="$(fmt_clock "${FH_RESETS_AT:-0}")"
+fi
+WK_COLOR="" WK_RESET_COLOR="" WK_CLOCK="" WK_WARN=""
+if [ -n "$WK_PCT" ]; then
+     WK_COLOR="$(gradient_worse "$WK_PCT" 60 85)"
+     WK_RESET_COLOR="$C_CYAN"; [ "$WK_PCT" -gt 85 ] && WK_RESET_COLOR="$C_RED"
+     WK_WARN="$(burn_rate_warning "$WK_PCT" "$WK_RESETS_AT" 604800 fmt_weekday_clock)"
+     WK_CLOCK="$(fmt_weekday_clock "${WK_RESETS_AT:-0}")"
+fi
+
+# Input tokens of the current context and output tokens of the latest response.
+if [ -n "$TOTAL_IN" ] && [ -n "$TOTAL_OUT" ]; then
+     TOKENS_VAL="$(printf '%s%s in · %s out%s' "$C_VAL" "$(fmt_k "$TOTAL_IN")" "$(fmt_k "$TOTAL_OUT")" "$RESET")"
+else
+     TOKENS_VAL="${C_NA}n/a${RESET}"
+fi
+
+# Formatted under the C locale: a comma-decimal locale rejects jq's number.
+COST_TXT=""
+if [ -n "$COST" ]; then
+     COST="$(LC_ALL=C; printf '%.2f' "$COST" 2>/dev/null)" && COST_TXT=" · ~\$${COST}"
+fi
+
+# --- rendering --------------------------------------------------------------
+# Knobs the width fitting turns down, in the order fit_grid does: warnings, reset clocks, session
+# cost, tokens cell, folder and branch text, meter dots.
+SHOW_WARN=1 SHOW_WK_CLOCK=1 SHOW_FH_CLOCK=1 SHOW_COST=1 SHOW_TOKENS=1
+BAR_W=$BAR_W_DEFAULT
+
+# Spaces completing a left-column value that already shows $1 visible characters.
+col_pad() { printf '%*s' "$((COL_W > $1 ? COL_W - $1 : 0))" ''; }
+
+# Prompt-cache cell " ◷<text>", padded to COL_W - METER_W visible chars.
+cache_cell() { # $1 color  $2 text
+     printf ' %s◷%s%s%s' "$1" "$2" "$RESET" "$(col_pad "$((METER_W + 2 + ${#2}))")"
 }
 
 # Colored 4-wide right-justified percentage, e.g. " 62%".
 pct4() { printf '%s%3d%%%s' "$2" "$1" "$RESET"; }
 
-# Metric cell: "<label:8><10-dot bar> <pct4>" — 23 visible chars.
+# Metric cell: "<label:8><BAR_W-dot bar> <pct4>".
 mseg() { # $1 label  $2 pct  $3 color
      printf '%s%-*s%s%s %s' \
-             "$C_LABEL" "$LBLW" "$1" "$RESET" "$(bar "$2" 10 "$3")" "$(pct4 "$2" "$3")"
+             "$C_LABEL" "$LBLW" "$1" "$RESET" "$(bar "$2" "$BAR_W" "$3")" "$(pct4 "$2" "$3")"
 }
 # Missing-metric cell of equal width: label(8) + "n/a" padded across the left-column value width.
 mseg_na() { # $1 label
@@ -295,73 +352,137 @@ mseg_na() { # $1 label
              "$C_LABEL" "$LBLW" "$1" "$RESET" "$C_NA" "$COL_W" 'n/a' "$RESET"
 }
 
-# Line 1: identity (model | folder · branch); model padded to the left-column value width.
-MODELSTR="$MODEL"
-[ -n "$EFFORT" ] && MODELSTR="$MODEL ($EFFORT)"
-FAST_MARK="" FAST_W=0
-if [ "$(j '.fast_mode == true')" = true ]; then FAST_MARK=" »" FAST_W=2; fi
-[ "${#MODELSTR}" -gt "$((COL_W - FAST_W))" ] && MODELSTR="${MODELSTR:0:COL_W-FAST_W}"
-# Padded by character count: `printf` field widths count bytes, and "»" is two.
-line1="$(printf '%s%-*s%s%s%s%s%s%s' "$C_LABEL" "$LBLW" 'model' "$RESET" "$C_CYAN" "$MODELSTR" "$FAST_MARK" "$(col_pad "$((${#MODELSTR} + FAST_W))")" "$RESET")"
-line1="${line1}${GUT}$(printf '%s%-*s%s%s%s%s' "$C_LABEL" "$LBLW" 'dir' "$RESET" "$C_VAL" "$DIRBRANCH" "$RESET")${PR_SEG}"
+# Sets line1..line4 from the values gathered above and the knobs; starts no process but the
+# subshells of its own helpers.
+render_grid() {
+     local model_txt="$MODEL_TXT" dir_txt="$DIR_FULL" left_a left_b right_a right_b lines_plain lines_pad lines_val
+     METER_W=$((BAR_W + 5)) # mseg: bar + space + 4-wide percentage
+     COL_W=$((METER_W + 6)) # visible width of every left-column value: a meter plus room for " /200k" or " ◷NNm"
 
-# Left column: ctx (row A) + cache (row B).
-if [ -n "$CTX_PCT" ]; then
-     CTX_LABEL="/$(fmt_window "$CTX_WINDOW")"
-     left_a="$(mseg 'ctx' "$CTX_PCT" "$(gradient_worse "$CTX_PCT" 40 65)") ${C_LABEL}${CTX_LABEL}${RESET}$(col_pad "$((METER_W + 1 + ${#CTX_LABEL}))")"
-else
-     left_a="$(mseg_na 'ctx')"
-fi
-if [ -n "$CACHE_PCT" ]; then
-     if [ -n "$CACHE_COLD" ]; then cc="$C_LABEL"; else cc="$(gradient_better "$CACHE_PCT" 70 40)"; fi
-     COUNTDOWN="$(cache_countdown)"
-     left_b="$(mseg 'cache' "$CACHE_PCT" "$cc")${COUNTDOWN:-$(col_pad "$METER_W")}"
-else
-     left_b="$(mseg_na 'cache')"
-fi
+     # Line 1: identity (model | folder · branch); model padded to the left-column value width.
+     [ "${#model_txt}" -gt "$((COL_W - FAST_W))" ] && model_txt="${model_txt:0:COL_W-FAST_W}"
+     if [ "${#dir_txt}" -gt "$DIR_TEXT_MAX" ]; then dir_txt="${dir_txt:0:DIR_TEXT_MAX-1}…"; fi
+     dir_txt="${WT_MARK}${dir_txt}"
+     # Padded by character count: `printf` field widths count bytes, and "»" is two.
+     line1="$(printf '%s%-*s%s%s%s%s%s%s' "$C_LABEL" "$LBLW" 'model' "$RESET" "$C_CYAN" "$model_txt" "$FAST_MARK" "$(col_pad "$((${#model_txt} + FAST_W))")" "$RESET")"
+     line1="${line1}${GUT}$(printf '%s%-*s%s%s%s%s' "$C_LABEL" "$LBLW" 'dir' "$RESET" "$C_VAL" "$dir_txt" "$RESET")${PR_SEG}"
 
-# Right column: rolling 5h (row A) + weekly (row B).
-# Rolling shows a wall-clock reset time (e.g. 10:50) behind a "↻" glyph, since a
-# session-length countdown is less useful than knowing when the window reopens.
-if [ -n "$FH_PCT" ]; then
-     fc="$(gradient_worse "$FH_PCT" 60 85)"
-     rc="$C_CYAN"; [ "$FH_PCT" -gt 85 ] && rc="$C_RED"
-     BURN_WARN="$(burn_rate_warning "$FH_PCT" "$FH_RESETS_AT" 18000 fmt_clock)"
-     right_a="$(mseg 'rolling' "$FH_PCT" "$fc") ${rc}↻$(fmt_clock "${FH_RESETS_AT:-0}")${RESET}${BURN_WARN:+ }${BURN_WARN}"
-else
-     right_a="$(mseg_na 'rolling')"
-fi
-if [ -n "$WK_PCT" ]; then
-     wc="$(gradient_worse "$WK_PCT" 60 85)"
-     rc="$C_CYAN"; [ "$WK_PCT" -gt 85 ] && rc="$C_RED"
-     WK_BURN="$(burn_rate_warning "$WK_PCT" "$WK_RESETS_AT" 604800 fmt_weekday_clock)"
-     right_b="$(mseg 'week' "$WK_PCT" "$wc") ${rc}$(fmt_weekday_clock "${WK_RESETS_AT:-0}")${RESET}${WK_BURN:+ }${WK_BURN}"
-else
-     right_b="$(mseg_na 'week')"
-fi
+     # Left column: ctx (row A) + cache (row B).
+     if [ -n "$CTX_PCT" ]; then
+          left_a="$(mseg 'ctx' "$CTX_PCT" "$CTX_COLOR") ${C_LABEL}${CTX_LABEL}${RESET}$(col_pad "$((METER_W + 1 + ${#CTX_LABEL}))")"
+     else
+          left_a="$(mseg_na 'ctx')"
+     fi
+     if [ -n "$CACHE_PCT" ]; then
+          left_b="$(mseg 'cache' "$CACHE_PCT" "$CACHE_COLOR")"
+          if [ -n "$CACHE_TXT" ]; then left_b="${left_b}$(cache_cell "$CACHE_TXT_COLOR" "$CACHE_TXT")"; else left_b="${left_b}$(col_pad "$METER_W")"; fi
+     else
+          left_b="$(mseg_na 'cache')"
+     fi
 
-line2="${left_a}${GUT}${right_a}"
-line3="${left_b}${GUT}${right_b}"
+     # Right column: rolling 5h (row A) + weekly (row B).
+     if [ -n "$FH_PCT" ]; then
+          right_a="$(mseg 'rolling' "$FH_PCT" "$FH_COLOR")"
+          [ "$SHOW_FH_CLOCK" = 1 ] && right_a="${right_a} ${FH_RESET_COLOR}↻${FH_CLOCK}${RESET}"
+          [ "$SHOW_WARN" = 1 ] && [ -n "$FH_WARN" ] && right_a="${right_a} ${FH_WARN}"
+     else
+          right_a="$(mseg_na 'rolling')"
+     fi
+     if [ -n "$WK_PCT" ]; then
+          right_b="$(mseg 'week' "$WK_PCT" "$WK_COLOR")"
+          [ "$SHOW_WK_CLOCK" = 1 ] && right_b="${right_b} ${WK_RESET_COLOR}${WK_CLOCK}${RESET}"
+          [ "$SHOW_WARN" = 1 ] && [ -n "$WK_WARN" ] && right_b="${right_b} ${WK_WARN}"
+     else
+          right_b="$(mseg_na 'week')"
+     fi
+     line2="${left_a}${GUT}${right_a}"
+     line3="${left_b}${GUT}${right_b}"
 
-# Line 4: session diff size (+added/-removed) + current-context input and latest-response output
-# tokens (right column).
-# Left-column value is padded to COL_W visible chars, matching the meter rows, so the
-# right-column GUT lands in the same place as the dir/rolling/week rows above it.
-LINES_PLAIN="+${LINES_ADDED} -${LINES_REMOVED}"
-LINES_PAD=$((COL_W - ${#LINES_PLAIN}))
-[ "$LINES_PAD" -lt 0 ] && LINES_PAD=0
-LINES_VAL="$(printf '%s+%s%s %s-%s%s%*s' "$C_GREEN" "$LINES_ADDED" "$RESET" "$C_RED" "$LINES_REMOVED" "$RESET" "$LINES_PAD" '')"
-line4="$(printf '%s%-*s%s%s' "$C_LABEL" "$LBLW" 'lines' "$RESET" "$LINES_VAL")"
-if [ -n "$TOTAL_IN" ] && [ -n "$TOTAL_OUT" ]; then
-	TOKENS_VAL="$(printf '%s%s in · %s out%s' "$C_VAL" "$(fmt_k "$TOTAL_IN")" "$(fmt_k "$TOTAL_OUT")" "$RESET")"
-	line4="${line4}${GUT}$(printf '%s%-*s%s%s' "$C_LABEL" "$LBLW" 'tokens' "$RESET" "$TOKENS_VAL")"
-else
-	line4="${line4}${GUT}$(printf '%s%-*s%s%s%s' "$C_LABEL" "$LBLW" 'tokens' "$RESET" "$C_NA" 'n/a')${RESET}"
-fi
+     # Line 4: session diff size (+added/-removed), then tokens and the session cost estimate (right
+     # column). The left-column value is padded to COL_W visible chars, matching the meter rows, so the
+     # right-column GUT lands where it does on the rows above; unpadded when nothing follows it.
+     lines_plain="+${LINES_ADDED} -${LINES_REMOVED}"
+     lines_pad=0
+     [ "$SHOW_TOKENS" = 1 ] && lines_pad=$((COL_W - ${#lines_plain}))
+     [ "$lines_pad" -lt 0 ] && lines_pad=0
+     lines_val="$(printf '%s+%s%s %s-%s%s%*s' "$C_GREEN" "$LINES_ADDED" "$RESET" "$C_RED" "$LINES_REMOVED" "$RESET" "$lines_pad" '')"
+     line4="$(printf '%s%-*s%s%s' "$C_LABEL" "$LBLW" 'lines' "$RESET" "$lines_val")"
+     [ "$SHOW_TOKENS" = 1 ] && line4="${line4}${GUT}$(printf '%s%-*s%s%s' "$C_LABEL" "$LBLW" 'tokens' "$RESET" "$TOKENS_VAL")"
+     [ "$SHOW_COST" = 1 ] && [ -n "$COST_TXT" ] && line4="${line4}${C_VAL}${COST_TXT}${RESET}"
+     return 0
+}
 
-# Formatted under the C locale: a comma-decimal locale rejects jq's number.
-if [ -n "$COST" ]; then
-     COST="$(LC_ALL=C; printf '%.2f' "$COST" 2>/dev/null)" && line4="${line4}${C_VAL} · ~\$${COST}${RESET}"
-fi
+# --- width fitting ---------------------------------------------------------
+# Prints the number of columns a line may use, or nothing when the grid is left as it is: COLUMNS is
+# unset, not a number or zero, or the margin leaves nothing.
+fit_budget() {
+     local margin="${CC_STATUSLINE_MARGIN:-$FIT_MARGIN_DEFAULT}" columns="${COLUMNS-}"
+     case "$columns" in '' | *[!0-9]*) return 0 ;; esac
+     case "$margin" in *[!0-9]*) margin=$FIT_MARGIN_DEFAULT ;; esac
+     columns=$((10#$columns))
+     [ "$columns" -gt "$((10#$margin))" ] && printf '%d' "$((columns - 10#$margin))"
+     return 0
+}
+
+# Prints the number of visible characters of $1: colour and OSC 8 link sequences count nothing and
+# every code point one, whatever the locale (in the C locale `${#var}` counts bytes, so the UTF-8
+# continuation bytes are dropped first).
+visible_width() ( # $1 text; a subshell, so the locale it sets is never restored
+     LC_ALL=C
+     text="$1" plain=""
+     while [[ "$text" == *"$ESC"* ]]; do
+          plain="${plain}${text%%"$ESC"*}"
+          text="${text#*"$ESC"}"
+          case "$text" in
+               '['*) text="${text#*m}" ;;
+               ']'*) text="${text#*$'\a'}" ;;
+          esac
+     done
+     plain="${plain}${text}"
+     plain="${plain//[$'\200'-$'\277']/}"
+     printf '%d' "${#plain}"
+)
+
+# Renders the grid and records each line's visible width in LINE_W.
+render_measured() {
+     render_grid
+     LINE_W=("$(visible_width "$line1")" "$(visible_width "$line2")" "$(visible_width "$line3")" "$(visible_width "$line4")")
+}
+
+line_over() { [ "${LINE_W[$2 - 1]}" -gt "$1" ]; } # $1 budget  $2 line number
+grid_over() { line_over "$1" 1 || line_over "$1" 2 || line_over "$1" 3 || line_over "$1" 4; } # $1 budget
+
+# Takes the grid down to $1 columns, one reduction at a time, re-rendering after each. A step runs only
+# while a line over the budget shows what it removes, so a long branch costs the meters nothing.
+# Returns 1 when a line is still over the budget at the narrowest grid; line1..line4 stay rendered.
+fit_grid() { # $1 budget
+     local budget=$1 shown n
+     render_measured
+     if { line_over "$budget" 2 && [ -n "$FH_WARN" ]; } || { line_over "$budget" 3 && [ -n "$WK_WARN" ]; }; then
+          SHOW_WARN=0
+          render_measured
+     fi
+     if line_over "$budget" 3 && [ -n "$WK_CLOCK" ]; then SHOW_WK_CLOCK=0; render_measured; fi
+     if line_over "$budget" 2 && [ -n "$FH_CLOCK" ]; then SHOW_FH_CLOCK=0; render_measured; fi
+     if line_over "$budget" 4 && [ -n "$COST_TXT" ]; then SHOW_COST=0; render_measured; fi
+     if line_over "$budget" 4; then SHOW_TOKENS=0; render_measured; fi
+     while line_over "$budget" 1; do
+          shown=${#DIR_FULL}
+          [ "$shown" -gt "$DIR_TEXT_MAX" ] && shown=$DIR_TEXT_MAX
+          [ "$shown" -gt "$DIR_TEXT_MIN" ] || break
+          n=$((shown - (LINE_W[0] - budget)))
+          [ "$n" -lt "$DIR_TEXT_MIN" ] && n=$DIR_TEXT_MIN
+          DIR_TEXT_MAX=$n
+          render_measured
+     done
+     if grid_over "$budget"; then
+          BAR_W=$BAR_W_NARROW
+          render_measured
+     fi
+     ! grid_over "$budget"
+}
+
+FIT_BUDGET="$(fit_budget)"
+if [ -n "$FIT_BUDGET" ]; then fit_grid "$FIT_BUDGET"; else render_grid; fi
 
 printf '%s\n%s\n%s\n%s\n' "$line1" "$line2" "$line3" "$line4"

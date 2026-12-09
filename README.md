@@ -68,6 +68,27 @@ place, so the statusline picks up changes without you touching
 `settings.json` again. Start a new session (or run `/statusline`) to pick up
 the initial change.
 
+## Narrow terminals
+
+When Claude Code tells the statusline how wide the terminal is (the `COLUMNS` environment variable), the
+grid is reduced until every line fits in `COLUMNS` minus a margin of 4 columns, the advice of Claude Code's
+documentation. Set `CC_STATUSLINE_MARGIN` to a number of columns to change the margin. With a terminal
+wide enough, with `COLUMNS` missing or not a number, or with a margin that leaves no room, the grid is
+printed as shown above.
+
+Reductions happen one at a time, in this order, and a step runs only while a line that is too wide shows
+what the step removes, so a long branch name costs the meters nothing:
+
+1. the `⚡` early-exhaustion warnings
+2. the weekly reset clock, then the rolling reset clock
+3. the session cost, then the tokens cell
+4. the folder and branch text, down to at least 12 characters (the PR number and its marker stay)
+5. the meter bars, from 10 to 5 dots
+
+Width counts visible characters: colour and link escapes take none, and the count is the same in a UTF-8
+and in the C locale. `⚡` is drawn two cells wide by many terminals; the margin and the warnings going
+first absorb that.
+
 ## Agent panel rows
 
 The plugin ships a small Claude Code mod that restyles the rows of Claude Code's built-in agent panel,

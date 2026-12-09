@@ -113,7 +113,7 @@ assert_stamped_since() { # $1 name  $2 file stem  $3 epoch the received_at must 
 run_sl() { # $1 payload -> sets OUT (stdout), ERR (stderr)
 	local err_file="$CASE_DIR/stderr"
 	# Polling is off unless POLL_INTERVAL is set; set but empty leaves the script its default interval.
-	OUT="$(printf '%s' "$1" | env -u CLAUDE_CONFIG_DIR PATH="$CASE_DIR/bin:$GUARD_BIN:$PATH" HOME="$HOME_DIR" CC_STATUSLINE_CACHE_DIR="$CACHE" \
+	OUT="$(printf '%s' "$1" | env -u CLAUDE_CONFIG_DIR -u COLUMNS -u CC_STATUSLINE_MARGIN ${FIT_COLUMNS:+COLUMNS=$FIT_COLUMNS} ${FIT_MARGIN:+CC_STATUSLINE_MARGIN=$FIT_MARGIN} ${FIT_LC_ALL:+LC_ALL=$FIT_LC_ALL} PATH="$CASE_DIR/bin:$GUARD_BIN:$PATH" HOME="$HOME_DIR" CC_STATUSLINE_CACHE_DIR="$CACHE" \
 		CC_STATUSLINE_USAGE_INTERVAL="${POLL_INTERVAL-0}" CC_STATUSLINE_USAGE_TIMEOUT="${POLL_TIMEOUT:-30}" "$SCRIPT" 2>"$err_file")"
 	ERR="$(cat "$err_file")"
 }
@@ -1211,6 +1211,125 @@ case_poll_gate_follows_the_interval() {
 	run_polling_sl "$(payload)"
 	wait_for_poll
 	assert_eq "the same reading is stale at a 60 s interval" 1 "$(calls)"
+}
+
+# --- cases: terminal width --------------------------------------------------
+assert_le() { # $1 name  $2 maximum  $3 actual
+	if [ "$3" -le "$2" ]; then pass; else fail "$1: expected at most $2, got $3"; fi
+}
+assert_matches() { # $1 name  $2 text  $3 extended regular expression
+	if printf '%s' "$2" | grep -Eq "$3"; then pass; else fail "$1: [$2] does not match [$3]"; fi
+}
+assert_ladder() { # $1 name  $2 line  $3 ERE dropped later  $4 ERE dropped earlier -> the later item may only be gone once the earlier one is
+	if printf '%s' "$2" | grep -Eq "$3" || ! printf '%s' "$2" | grep -Eq "$4"; then pass; else fail "$1: [$2] lost $3 while still showing $4"; fi
+}
+
+widest() { # widest line of OUT in visible characters
+	printf '%s\n' "$OUT" | strip_ansi | jq -Rs 'split("\n") | map(length) | max'
+}
+
+fit_payload() { # [$1 rolling pct  $2 weekly pct] -> every cell filled; the default percentages raise both early-exhaustion warnings
+	local t repo
+	t=$(now)
+	repo="$CASE_DIR/a-rather-long-project-folder"
+	printf '%s\n' '#!/bin/sh' 'echo feat/a-very-long-branch-name-for-the-width-tests' >"$CASE_DIR/bin/git" # the statusline asks git for the branch
+	chmod +x "$CASE_DIR/bin/git"
+	limits_payload "${1:-95}" "$((t + 1800))" "${2:-80}" "$((t + 3 * 86400))" | jq -c --argjson exp "$((t + 240))" --arg cwd "$repo" '
+		.model.display_name = "Claude Fable" | .effort = {level: "xhigh"} | .fast_mode = true
+		| .workspace.current_dir = $cwd | .pr = {number: 1234, review_state: "approved"}
+		| .cost.total_cost_usd = 12.34 | .cost.total_api_duration_ms = 5000
+		| .prompt_cache = {warm: true, expires_at: $exp, ttl: "5m"}'
+}
+
+dots_in_line() { plain_line "$1" | grep -o '●' | wc -l | tr -d ' '; } # $1 line number
+
+case_fit_unfitted_layouts_are_identical() {
+	local payload cols unfitted
+	payload="$(fit_payload)"
+	run_sl "$payload"
+	assert_four_lines "COLUMNS unset"
+	assert_empty_stderr "COLUMNS unset"
+	unfitted="$(printf '%s' "$OUT" | tr '0-9' '#')"
+	for cols in 200 abc 0 -5; do
+		FIT_COLUMNS="$cols" run_sl "$payload"
+		assert_eq "COLUMNS=$cols leaves the layout alone" "$unfitted" "$(printf '%s' "$OUT" | tr '0-9' '#')"
+	done
+}
+
+case_fit_80_columns_fits_and_keeps_the_essentials() {
+	FIT_COLUMNS=80 run_sl "$(fit_payload)"
+	assert_four_lines "80 columns"
+	assert_empty_stderr "80 columns"
+	assert_le "80 columns: widest line" 76 "$(widest)"
+	assert_contains "80 columns: ctx" "$(plain_line 2)" "ctx"
+	assert_contains "80 columns: rolling" "$(plain_line 2)" "rolling"
+	assert_contains "80 columns: cache" "$(plain_line 3)" "cache"
+	assert_contains "80 columns: PR number kept" "$(plain_line 1)" "#1234"
+	assert_aligned "80 columns"
+}
+
+case_fit_margin_can_be_changed() {
+	FIT_COLUMNS=80 FIT_MARGIN=0 run_sl "$(fit_payload)"
+	assert_le "margin 0: widest line" 80 "$(widest)"
+	if [ "$(widest)" -ge 77 ]; then pass; else fail "margin 0 did not use the extra columns: widest line is $(widest)"; fi
+	FIT_COLUMNS=80 FIT_MARGIN=10 run_sl "$(fit_payload)"
+	assert_le "margin 10: widest line" 70 "$(widest)"
+	assert_empty_stderr "margin 10"
+}
+
+case_fit_reductions_follow_the_ladder() {
+	local cols payload
+	payload="$(fit_payload)"
+	for cols in 120 100 90 84 80 76 72 68 66; do
+		FIT_COLUMNS="$cols" run_sl "$payload"
+		assert_empty_stderr "$cols columns"
+		assert_le "$cols columns: widest line" "$((cols - 4))" "$(widest)"
+		assert_ladder "$cols columns, rolling line" "$(plain_line 2)" '↻' '⚡'
+		assert_ladder "$cols columns, week line" "$(plain_line 3)" '% [A-Z][a-z]{2} [0-9]{2}:[0-9]{2}' '⚡'
+		assert_ladder "$cols columns, line 4" "$(plain_line 4)" 'tokens' '~\$'
+	done
+}
+
+case_fit_only_the_overflowing_line_gives_way() {
+	FIT_COLUMNS=80 run_sl "$(fit_payload 30 50)"
+	assert_le "calm meters, long branch: widest line" 76 "$(widest)"
+	assert_contains "the PR number is kept" "$(plain_line 1)" "#1234"
+	assert_contains "rolling keeps its reset clock" "$(plain_line 2)" "↻"
+	assert_matches "week keeps its reset clock" "$(plain_line 3)" '% [A-Z][a-z]{2} [0-9]{2}:[0-9]{2}'
+	assert_contains "the cost is kept" "$(plain_line 4)" "~\$12.34"
+	assert_contains "the tokens are kept" "$(plain_line 4)" "tokens"
+}
+
+case_fit_bars_shrink_only_after_everything_else() {
+	FIT_COLUMNS=66 run_sl "$(fit_payload)"
+	assert_eq "66 columns keep the 10-dot bars" 20 "$(dots_in_line 2)"
+	FIT_COLUMNS=62 run_sl "$(fit_payload)"
+	assert_four_lines "62 columns"
+	assert_le "62 columns: widest line" 58 "$(widest)"
+	assert_eq "62 columns shrink the bars to 5 dots" 10 "$(dots_in_line 2)"
+	assert_aligned "62 columns"
+	assert_empty_stderr "62 columns"
+}
+
+case_fit_pr_link_takes_no_room() {
+	local base linked plain
+	base="$(fit_payload)"
+	FIT_COLUMNS=80 run_sl "$base"
+	plain="$(printf '%s\n' "$OUT" | strip_ansi)"
+	FIT_COLUMNS=80 run_sl "$(printf '%s' "$base" | jq -c '.pr.url = "https://example.com/pull/1234"')"
+	linked="$(printf '%s\n' "$OUT" | strip_ansi)"
+	assert_contains "the PR link is in the output" "$OUT" "${ESC}]8;;https://example.com/pull/1234${BEL}"
+	assert_eq "a PR link leaves the visible layout as it was" "$plain" "$linked"
+}
+
+case_fit_width_is_the_same_in_every_locale() {
+	local lc
+	for lc in C "$(utf8_locale)"; do
+		[ -n "$lc" ] || continue
+		FIT_LC_ALL="$lc" FIT_COLUMNS=70 run_sl "$(fit_payload)"
+		assert_le "locale $lc: widest line" 66 "$(widest)"
+		assert_empty_stderr "locale $lc"
+	done
 }
 
 # --- cases: runner ----------------------------------------------------------
