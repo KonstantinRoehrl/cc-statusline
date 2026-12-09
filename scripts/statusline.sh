@@ -327,9 +327,20 @@ if [ -n "$COST" ]; then
 fi
 
 # --- rendering --------------------------------------------------------------
-# Knobs the width fitting turns down, in the order fit_grid does: warnings, reset clocks, session
-# cost, tokens cell, folder and branch text, meter dots.
-SHOW_WARN=1 SHOW_WK_CLOCK=1 SHOW_FH_CLOCK=1 SHOW_COST=1 SHOW_TOKENS=1
+# The width-fitting ladder: one entry per knob fit_grid turns down, in the order it does, each as
+# "<knob> <line>:<variable>...". An entry runs while an over-budget grid line (1-4) shows what it
+# removes: <variable> is set, or empty on the entry for content that is always there. A new segment
+# declares its knob and step here, and render_grid honours the knob. fit_grid ends the ladder with two
+# steps that flip no knob: the folder and branch text is truncated, then the meter dots shrink. The
+# one-column layout reduces within each row instead, in stack_meter, stack_identity and stack_activity.
+FIT_STEPS=(
+     'SHOW_WARN 2:FH_WARN 3:WK_WARN'
+     'SHOW_WK_CLOCK 3:WK_CLOCK'
+     'SHOW_FH_CLOCK 2:FH_CLOCK'
+     'SHOW_COST 4:COST_TXT'
+     'SHOW_TOKENS 4:'
+)
+for fit_step in "${FIT_STEPS[@]}"; do printf -v "${fit_step%% *}" 1; done
 BAR_W=$BAR_W_DEFAULT
 
 # Spaces completing a left-column value that already shows $1 visible characters.
@@ -454,20 +465,35 @@ render_measured() {
 line_over() { [ "${LINE_W[$2 - 1]}" -gt "$1" ]; } # $1 budget  $2 line number
 grid_over() { line_over "$1" 1 || line_over "$1" 2 || line_over "$1" 3 || line_over "$1" 4; } # $1 budget
 
-# Takes the grid down to $1 columns, one reduction at a time, re-rendering after each. A step runs only
-# while a line over the budget shows what it removes, so a long branch costs the meters nothing.
+# Whether a ladder entry's "<line>:<variable>" pairs ($2...) name an over-budget line (budget $1) that
+# shows what the entry removes.
+fit_step_applies() { # $1 budget  $2... pairs
+     local budget=$1 pair variable
+     shift
+     for pair in "$@"; do
+          line_over "$budget" "${pair%%:*}" || continue
+          variable=${pair#*:}
+          [ -z "$variable" ] && return 0
+          [ -n "${!variable}" ] && return 0
+     done
+     return 1
+}
+
+# Takes the grid down to $1 columns, one reduction at a time, re-rendering after each: the FIT_STEPS
+# ladder, then the folder and branch text, then the meter dots. A step runs only while a line over the
+# budget shows what it removes, so a long branch costs the meters nothing.
 # Returns 1 when a line is still over the budget at the narrowest grid; line1..line4 stay rendered.
 fit_grid() { # $1 budget
-     local budget=$1 shown n
+     local budget=$1 shown n step knob pairs
      render_measured
-     if { line_over "$budget" 2 && [ -n "$FH_WARN" ]; } || { line_over "$budget" 3 && [ -n "$WK_WARN" ]; }; then
-          SHOW_WARN=0
-          render_measured
-     fi
-     if line_over "$budget" 3 && [ -n "$WK_CLOCK" ]; then SHOW_WK_CLOCK=0; render_measured; fi
-     if line_over "$budget" 2 && [ -n "$FH_CLOCK" ]; then SHOW_FH_CLOCK=0; render_measured; fi
-     if line_over "$budget" 4 && [ -n "$COST_TXT" ]; then SHOW_COST=0; render_measured; fi
-     if line_over "$budget" 4; then SHOW_TOKENS=0; render_measured; fi
+     for step in "${FIT_STEPS[@]}"; do
+          read -r knob pairs <<<"$step"
+          # shellcheck disable=SC2086 # the pairs are the words to split
+          if fit_step_applies "$budget" $pairs; then
+               printf -v "$knob" 0
+               render_measured
+          fi
+     done
      while line_over "$budget" 1; do
           shown=${#DIR_FULL}
           [ "$shown" -gt "$DIR_TEXT_MAX" ] && shown=$DIR_TEXT_MAX
