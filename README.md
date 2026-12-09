@@ -1,6 +1,6 @@
 # cc-statusline
 
-A 4-line ANSI dashboard statusline for [Claude Code](https://claude.com/claude-code):
+An ANSI dashboard statusline (4 lines, or 6 rows on a narrow terminal) for [Claude Code](https://claude.com/claude-code):
 
 ```
 model   Sonnet 5 (high)         dir     Programming #42 ✓
@@ -72,9 +72,10 @@ the initial change.
 
 When Claude Code tells the statusline how wide the terminal is (the `COLUMNS` environment variable), the
 grid is reduced until every line fits in `COLUMNS` minus a margin of 4 columns, the advice of Claude Code's
-documentation. Set `CC_STATUSLINE_MARGIN` to a number of columns to change the margin. With a terminal
-wide enough, with `COLUMNS` missing or not a number, or with a margin that leaves no room, the grid is
-printed as shown above.
+documentation, which assumes the `"padding": 0` of the snippet above. Set `CC_STATUSLINE_MARGIN` to a
+number of columns to change the margin, and add the value of a non-zero `statusLine.padding` to it. With
+a terminal wide enough, with `COLUMNS` missing or not a number, or with a margin that leaves no room, the
+grid is printed as shown above.
 
 Reductions happen one at a time, in this order, and a step runs only while a line that is too wide shows
 what the step removes, so a long branch name costs the meters nothing:
@@ -136,7 +137,8 @@ Claude Code invokes the configured `statusLine` command on an interval,
 piping a JSON payload (model, effort, workspace, context-window usage,
 rate-limit usage, session cost) to stdin. `scripts/statusline.sh` reads that
 payload with `jq`, computes percentages and reset times, and prints four
-ANSI-colored lines. The last raw payload is cached at
+ANSI-colored lines (six rows when the terminal is too narrow for the grid, see
+[Narrow terminals](#narrow-terminals)). The last raw payload is cached at
 `~/.claude/statusline-last-payload.json` for debugging or discovering new
 fields Claude Code starts sending.
 
