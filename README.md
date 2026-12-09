@@ -85,6 +85,20 @@ what the step removes, so a long branch name costs the meters nothing:
 4. the folder and branch text, down to at least 12 characters (the PR number and its marker stay)
 5. the meter bars, from 10 to 5 dots
 
+When the grid still does not fit after that, the statusline stacks into one column of 6 rows: ctx, cache,
+rolling, week, then an identity row (model, folder, branch, PR) and an activity row (lines, tokens, cost).
+A meter without data keeps its row and shows `n/a`. Each row starts from its full content and reduces only
+itself, so a wide row never costs a narrow one anything:
+
+- a meter row loses its warning, then its reset clock (or the `/200k` or countdown cell), then its bar
+  shrinks to 5 dots, then the bar goes, leaving the label and the percentage
+- the identity row loses the PR, the branch, then the effort and the fast marker, then the folder is
+  truncated (down to at least 12 characters), and last the model name
+- the activity row loses the cost, then the tokens
+- a row that is still too wide is cut with a trailing `…`
+
+The weekly meter stays in every layout. Below about 20 columns the output is best effort.
+
 Width counts visible characters: colour and link escapes take none, and the count is the same in a UTF-8
 and in the C locale. `⚡` is drawn two cells wide by many terminals; the margin and the warnings going
 first absorb that.

@@ -7,6 +7,8 @@
 #   2) ctx meter        | rolling (5h) meter + reset clock
 #   3) cache meter       | weekly meter + reset
 #   4) lines +/- (session) | tokens in/out · session cost estimate
+# When even the narrowest grid does not fit, six one-column rows are printed instead: ctx, cache,
+# rolling, week, identity, activity (see render_stacked).
 #
 # ASCII/Unicode-block visualizers, no emojis. Color = health (green good, orange
 # watch, red bad); for cache-hit the scale inverts since higher is better.
@@ -482,7 +484,143 @@ fit_grid() { # $1 budget
      ! grid_over "$budget"
 }
 
-FIT_BUDGET="$(fit_budget)"
-if [ -n "$FIT_BUDGET" ]; then fit_grid "$FIT_BUDGET"; else render_grid; fi
+# --- stacked layout ---------------------------------------------------------
+# Prints $1 cut to $2 visible characters, the last being "…". Colour sequences are kept whole and an
+# open link is closed, so the cut leaves no escape sequence unterminated; the caller resets the colour.
+cut_visible() ( # $1 text  $2 width; a subshell, so the locale it sets is never restored
+     LC_ALL=C
+     text="$1" keep=$(($2 - 1)) seen=0 link=0 out="" i=0
+     while [ "$i" -lt "${#text}" ]; do
+          char="${text:i:1}"
+          case "$char" in
+               "$ESC")
+                    rest="${text:i+1}"
+                    case "$rest" in
+                         '['*) after="${rest#*m}" ;;
+                         ']'*)
+                              after="${rest#*$'\a'}"
+                              case "$rest" in ']8;;'$'\a'*) link=0 ;; ']8;;'*) link=1 ;; esac
+                              ;;
+                         *) after="$rest" ;;
+                    esac
+                    out="${out}${text:i:${#text}-i-${#after}}"
+                    i=$((${#text} - ${#after}))
+                    ;;
+               [$'\200'-$'\277']) out="${out}${char}" i=$((i + 1)) ;;
+               *)
+                    [ "$seen" -ge "$keep" ] && break
+                    out="${out}${char}" seen=$((seen + 1)) i=$((i + 1))
+                    ;;
+          esac
+     done
+     [ "$link" = 1 ] && out="${out}${ESC}]8;;"$'\a'
+     printf '%s…' "$out"
+)
 
-printf '%s\n%s\n%s\n%s\n' "$line1" "$line2" "$line3" "$line4"
+# Meter row "<label> <bar> <pct>" and its trailing cells, reduced as $1 says: 1 drops the warning, 2 the
+# trailing cell, 3 shrinks the bar, 4 drops it. A meter without data keeps its row, unpadded.
+stack_meter() { # $1 level  $2 label  $3 pct  $4 color  $5 trailing cell  $6 warning
+     local level=$1 BAR_W=$BAR_W_DEFAULT COL_W=0
+     if [ -z "$3" ]; then ROW="$(mseg_na "$2")"; return 0; fi
+     [ "$level" -ge 3 ] && BAR_W=$BAR_W_NARROW
+     if [ "$level" -ge 4 ]; then
+          ROW="$(printf '%s%-*s%s' "$C_LABEL" "$LBLW" "$2" "$RESET")$(pct4 "$3" "$4")"
+          return 0
+     fi
+     ROW="$(mseg "$2" "$3" "$4")"
+     [ "$level" -lt 2 ] && ROW="${ROW}${5}"
+     [ "$level" -lt 1 ] && [ -n "$6" ] && ROW="${ROW} ${6}"
+     return 0
+}
+
+# Sets ROW to the identity row from its parts; folder and branch are left out when empty.
+stack_identity_row() { # $1 model  $2 fast mark  $3 folder  $4 branch  $5 PR segment
+     ROW="${C_CYAN}${1}${2}${RESET}"
+     [ -n "$3" ] && ROW="${ROW}${C_LABEL} · ${C_VAL}${WT_MARK}${3}${RESET}"
+     [ -n "$4" ] && ROW="${ROW}${C_LABEL} · ${C_VAL}${4}${RESET}"
+     ROW="${ROW}${5}"
+}
+
+# Identity row, reduced as $1 says: 1 drops the PR segment, 2 the branch, 3 the effort and the fast
+# marker, 4 truncates the folder (never below DIR_TEXT_MIN), 5 truncates the model name.
+stack_identity() { # $1 level  $2 budget
+     local level=$1 model="$MODEL_TXT" mark="$FAST_MARK" folder="$FOLDER" branch="$BRANCH" pr="$PR_SEG" keep width
+     [ "$level" -ge 1 ] && pr=""
+     [ "$level" -ge 2 ] && branch=""
+     [ "$level" -ge 3 ] && model="$MODEL" mark=""
+     stack_identity_row "$model" "$mark" "$folder" "$branch" "$pr"
+     if [ "$level" -ge 4 ]; then
+          width="$(visible_width "$folder")"
+          keep=$((width - $(visible_width "$ROW") + $2))
+          [ "$keep" -lt "$DIR_TEXT_MIN" ] && keep=$DIR_TEXT_MIN
+          [ "$keep" -lt "$width" ] && folder="$(cut_visible "$folder" "$keep")"
+          stack_identity_row "$model" "$mark" "$folder" "$branch" "$pr"
+     fi
+     if [ "$level" -ge 5 ]; then
+          width="$(visible_width "$model")"
+          keep=$((width - $(visible_width "$ROW") + $2))
+          [ "$keep" -lt 1 ] && keep=1
+          [ "$keep" -lt "$width" ] && model="$(cut_visible "$model" "$keep")"
+          stack_identity_row "$model" "$mark" "$folder" "$branch" "$pr"
+     fi
+}
+
+# Activity row: the session's lines, then the tokens and the cost when known; 1 drops the cost, 2 the tokens.
+stack_activity() { # $1 level
+     ROW="${C_GREEN}+${LINES_ADDED}${RESET} ${C_RED}-${LINES_REMOVED}${RESET}"
+     if [ "$1" -lt 2 ] && [ -n "$TOTAL_IN" ] && [ -n "$TOTAL_OUT" ]; then
+          ROW="${ROW}${C_VAL} · $(fmt_k "$TOTAL_IN") in · $(fmt_k "$TOTAL_OUT") out${RESET}"
+     fi
+     [ "$1" -lt 1 ] && [ -n "$COST_TXT" ] && ROW="${ROW}${C_VAL}${COST_TXT}${RESET}"
+     return 0
+}
+
+# Sets ROW from the builder at the first reduction level up to $2 whose row fits $1 columns, cutting
+# what the deepest level leaves over. A builder is called as `builder LEVEL ARGS...`.
+stack_row() { # $1 budget  $2 deepest level  $3 builder  $4... its arguments
+     local budget=$1 deepest=$2 builder=$3 level=0 width
+     shift 3
+     "$builder" "$level" "$@"
+     width="$(visible_width "$ROW")"
+     while [ "$width" -gt "$budget" ] && [ "$level" -lt "$deepest" ]; do
+          level=$((level + 1))
+          "$builder" "$level" "$@"
+          width="$(visible_width "$ROW")"
+     done
+     [ "$width" -gt "$budget" ] && ROW="$(cut_visible "$ROW" "$budget")${RESET}"
+     return 0
+}
+
+# Sets row1..row6 for one column: ctx, cache, rolling, week, identity, activity. Each row starts from
+# its full content and reduces only itself.
+render_stacked() { # $1 budget
+     local budget=$1 cache_cell=""
+     [ -n "$CACHE_TXT" ] && cache_cell=" ${CACHE_TXT_COLOR}◷${CACHE_TXT}${RESET}"
+     stack_row "$budget" 4 stack_meter ctx "$CTX_PCT" "$CTX_COLOR" " ${C_LABEL}${CTX_LABEL}${RESET}"
+     row1="$ROW"
+     stack_row "$budget" 4 stack_meter cache "$CACHE_PCT" "$CACHE_COLOR" "$cache_cell"
+     row2="$ROW"
+     stack_row "$budget" 4 stack_meter rolling "$FH_PCT" "$FH_COLOR" " ${FH_RESET_COLOR}↻${FH_CLOCK}${RESET}" "$FH_WARN"
+     row3="$ROW"
+     stack_row "$budget" 4 stack_meter week "$WK_PCT" "$WK_COLOR" " ${WK_RESET_COLOR}${WK_CLOCK}${RESET}" "$WK_WARN"
+     row4="$ROW"
+     stack_row "$budget" 5 stack_identity "$budget"
+     row5="$ROW"
+     stack_row "$budget" 2 stack_activity
+     row6="$ROW"
+}
+
+FIT_BUDGET="$(fit_budget)"
+STACKED=""
+if [ -z "$FIT_BUDGET" ]; then
+     render_grid
+elif ! fit_grid "$FIT_BUDGET"; then
+     render_stacked "$FIT_BUDGET"
+     STACKED=1
+fi
+
+if [ -n "$STACKED" ]; then
+     printf '%s\n%s\n%s\n%s\n%s\n%s\n' "$row1" "$row2" "$row3" "$row4" "$row5" "$row6"
+else
+     printf '%s\n%s\n%s\n%s\n' "$line1" "$line2" "$line3" "$line4"
+fi

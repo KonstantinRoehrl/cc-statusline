@@ -1238,6 +1238,7 @@ fit_payload() { # [$1 rolling pct  $2 weekly pct] -> every cell filled; the defa
 		.model.display_name = "Claude Fable" | .effort = {level: "xhigh"} | .fast_mode = true
 		| .workspace.current_dir = $cwd | .pr = {number: 1234, review_state: "approved"}
 		| .cost.total_cost_usd = 12.34 | .cost.total_api_duration_ms = 5000
+			| .cost.total_lines_added = 30 | .cost.total_lines_removed = 10
 		| .prompt_cache = {warm: true, expires_at: $exp, ttl: "5m"}'
 }
 
@@ -1330,6 +1331,71 @@ case_fit_width_is_the_same_in_every_locale() {
 		assert_le "locale $lc: widest line" 66 "$(widest)"
 		assert_empty_stderr "locale $lc"
 	done
+}
+
+# --- cases: stacked layout --------------------------------------------------
+row_count() { printf '%s\n' "$OUT" | wc -l | tr -d ' '; }
+
+case_fit_40_columns_stacks_six_rows() {
+	FIT_COLUMNS=40 run_sl "$(fit_payload)"
+	assert_empty_stderr "40 columns"
+	assert_eq "40 columns: row count" 6 "$(row_count)"
+	assert_le "40 columns: widest row" 36 "$(widest)"
+	assert_matches "row 1 is ctx" "$(plain_line 1)" '^ctx '
+	assert_matches "row 2 is cache" "$(plain_line 2)" '^cache '
+	assert_matches "row 3 is rolling" "$(plain_line 3)" '^rolling '
+	assert_matches "row 4 is week" "$(plain_line 4)" '^week '
+	assert_contains "row 5 names the model" "$(plain_line 5)" "Claude"
+	assert_contains "row 6 shows the lines" "$(plain_line 6)" "+30 -10"
+}
+
+case_fit_stacked_rows_without_data_keep_their_place() {
+	FIT_COLUMNS=40 run_sl '{"model":{"display_name":"Claude"}}'
+	assert_empty_stderr "stacked, no data"
+	assert_eq "stacked, no data: row count" 6 "$(row_count)"
+	assert_matches "ctx without data" "$(plain_line 1)" '^ctx +n/a'
+	assert_matches "cache without data" "$(plain_line 2)" '^cache +n/a'
+	assert_matches "rolling without data" "$(plain_line 3)" '^rolling +n/a'
+	assert_matches "week without data" "$(plain_line 4)" '^week +n/a'
+	assert_contains "activity row" "$(plain_line 6)" "+0 -0"
+}
+
+case_fit_stacked_rows_start_from_their_full_content() {
+	FIT_COLUMNS=50 run_sl "$(fit_payload)"
+	assert_eq "50 columns: row count" 6 "$(row_count)"
+	assert_le "50 columns: widest row" 46 "$(widest)"
+	assert_contains "rolling keeps its clock" "$(plain_line 3)" "↻"
+	assert_contains "rolling keeps its warning" "$(plain_line 3)" "⚡"
+	assert_contains "week keeps its warning" "$(plain_line 4)" "⚡"
+}
+
+case_fit_stacked_meters_degrade_row_by_row() {
+	FIT_COLUMNS=30 run_sl "$(fit_payload)"
+	assert_eq "30 columns: row count" 6 "$(row_count)"
+	assert_le "30 columns: widest row" 26 "$(widest)"
+	assert_eq "30 columns keep the 10-dot bar" 10 "$(dots_in_line 1)"
+	assert_not_contains "30 columns drop the rolling clock" "$(plain_line 3)" "↻"
+	assert_contains "6th row keeps the lines" "$(plain_line 6)" "+30 -10"
+	FIT_COLUMNS=24 run_sl "$(fit_payload)"
+	assert_le "24 columns: widest row" 20 "$(widest)"
+	assert_eq "24 columns shrink the bar to 5 dots" 5 "$(dots_in_line 3)"
+	FIT_COLUMNS=20 run_sl "$(fit_payload)"
+	assert_le "20 columns: widest row" 16 "$(widest)"
+	assert_eq "20 columns drop the bar" 0 "$(dots_in_line 3)"
+	assert_matches "20 columns keep label and percentage" "$(plain_line 3)" '^rolling +95%'
+	assert_matches "week stays at 20 columns" "$(plain_line 4)" '^week +80%'
+	assert_empty_stderr "20 columns"
+}
+
+case_fit_stacked_long_names_still_fit() {
+	local payload
+	payload="$(fit_payload | jq -c '.model.display_name = "A-very-long-model-display-name-for-the-narrow-test"
+		| .workspace.current_dir = "/nonexistent/an-extremely-long-folder-name-that-cannot-possibly-fit-in-the-row"')"
+	FIT_COLUMNS=40 run_sl "$payload"
+	assert_empty_stderr "long names"
+	assert_eq "long names: row count" 6 "$(row_count)"
+	assert_le "long names: widest row" 36 "$(widest)"
+	assert_matches "the identity row ends in an ellipsis" "$(plain_line 5)" '…$'
 }
 
 # --- cases: runner ----------------------------------------------------------
