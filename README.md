@@ -19,8 +19,9 @@ lines   +214 -58                tokens  90.8k in · 12.1k out · ~$1.42
 Meters are dotted bars, gradient-colored by health (green → amber → red as
 usage climbs; the cache-hit meter inverts the scale since higher is better).
 No emojis. Everything comes from the JSON payload Claude Code feeds the
-statusline command on stdin, except that the rolling and weekly meters also use
-account usage the statusline asks the `claude` CLI for (see [How it works](#how-it-works)).
+statusline command on stdin, except that the rolling and weekly meters fall back to
+account usage the statusline asks the `claude` CLI for when no session has reported
+any lately (see [How it works](#how-it-works)).
 
 ## Requirements
 
@@ -119,13 +120,18 @@ interrupted run leaves behind once it is 10 minutes old;
 if the directory is unusable the statusline silently falls back to its own session's numbers.
 `~/.claude/statusline-last-payload.json` is a debugging aid only: nothing reads it back.
 
-Sessions only learn about usage from their own requests, so the statusline also asks the `claude` CLI
-for account usage in the background about every 60 s (`scripts/usage-poll.sh`, saved as
-`account-usage.limits.json` in the same directory). The statusline never waits for it. It causes no
-model turn, and the plugin handles no credentials. Each call takes about 2.8 s of wall time and 2.7 s
-of CPU time; at the 60 s interval that CPU time comes to roughly 4.5% of one CPU core while any
-statusline is open. Set `CC_STATUSLINE_USAGE_INTERVAL` to change the interval in seconds, or to `0`
-to turn polling off. A `claude` call is stopped after 30 s
+The meters use what the sessions send. Only when no cached reading, from any session or from the poll,
+is under 60 s old (for example while a script runs headless Claude sessions that report nothing) does
+the statusline ask the `claude` CLI for account usage in the background (`scripts/usage-poll.sh`,
+saved as `account-usage.limits.json` in the same directory). The statusline never waits for it. It
+causes no model turn, and the plugin handles no credentials. A poll stamps its result when it
+finishes, so the worst age of a reading is about the interval plus the statusline's `refreshInterval`
+(about 90 s with the snippet's 30). A run whose payload has no `session_id` is never saved and so
+never suppresses polling. Each call takes about 2.8 s of wall time and 2.7 s of CPU time; at the 60 s
+interval that CPU time comes to roughly 4.5% of one CPU core in the worst case, with no session
+reporting, and falls towards zero while sessions stream. Set `CC_STATUSLINE_USAGE_INTERVAL` to change
+the interval in seconds, or to `0` to turn polling off; it is both the age under which a reading counts
+as fresh and the minimum gap between attempts. A `claude` call is stopped after 30 s
 (`CC_STATUSLINE_USAGE_TIMEOUT`). Failures back off up to 15 minutes, and the meters fall back to the
 sessions' own readings. The request is not a documented Claude Code interface; it was verified on
 Claude Code 2.1.337.

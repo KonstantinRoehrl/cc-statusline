@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Account usage poll, started detached by every statusline.sh run: asks the `claude` CLI for the
 # account's rate-limit windows and saves them as one more snapshot, account-usage.limits.json. Owns
-# when a poll is due, its timeout and its state files. Best-effort: every failure is silent.
+# when a poll is due (the interval has passed since the last attempt and no cached reading is fresher
+# than the interval), its timeout and its state files. Best-effort: every failure is silent.
 # Usage: usage-poll.sh <cache-dir>
 exec 2>/dev/null
 
@@ -57,6 +58,15 @@ due() {
 	[ "$last" -gt "$now" ] || [ $((now - last)) -ge "$pause" ]
 }
 
+# Succeeds when some snapshot holds a reading received less than INTERVAL seconds ago. A stamp of 0
+# (age unknown), a missing one or one in the future never counts, so a clock set back cannot stop polling.
+fresh_reading() {
+	local now newest
+	now="$(date +%s)"
+	newest="$(awk 1 ./*.limits.json | jq -nRr --argjson now "$now" '[inputs | fromjson? | objects | .received_at | numbers | select(. <= $now) | floor] | max // 0')" || return 1
+	[ "$newest" -gt 0 ] && [ $((now - newest)) -lt "$INTERVAL" ]
+}
+
 CHILD="" TMP=""
 cleanup() {
 	[ -z "$CHILD" ] || kill -9 "$CHILD"
@@ -104,12 +114,13 @@ poll() {
 }
 
 due || exit 0
+! fresh_reading || exit 0
 # A poll that died without releasing the lock must not stop polling for good.
 find "$LOCK" -prune -mmin +2 -exec rmdir {} \;
 mkdir "$LOCK" || exit 0
 trap cleanup EXIT
 trap 'exit 0' HUP INT TERM
-due || exit 0 # another run may have polled between the first check and the lock
+{ due && ! fresh_reading; } || exit 0 # another run may have polled, or stamped a reading, between the first check and the lock
 STARTED="$(date +%s)"
 printf '%s %s\n' "$STARTED" "$FAILURES" >"$STATE" || exit 0
 if poll; then FAILURES=0; else FAILURES=$((FAILURES + 1)); fi

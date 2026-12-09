@@ -813,7 +813,7 @@ case_poll_result_beats_an_idle_payload() {
 	assert_contains "weekly shows the polled usage" "$(plain_line 3)" " 34%"
 	assert_eq "poll reset time is rounded to the second" "$reset" "$(snapshot_field account-usage .five_hour.resets_at)"
 	assert_stamped_since "poll result" account-usage "$t"
-	assert_eq "second run is inside the interval" 1 "$(calls)"
+	assert_eq "the fresh poll result and the interval both stop a second poll" 1 "$(calls)"
 	assert_empty_stderr "poll result"
 	assert_aligned "poll result"
 }
@@ -972,7 +972,7 @@ case_poll_failures_leave_the_payload() {
 		"cat >/dev/null; echo '$unavailable'" "cat >/dev/null; echo '$usable'; exit 1"; do
 		fresh_sandbox
 		stub_claude "$body"
-		live="$(limits_payload 41 "$(($(now) + 3600))")"
+		live="$(api_payload 0 41 "$(($(now) + 3600))")"
 		run_polling_sl "$live"
 		wait_for_poll
 		run_polling_sl "$live"
@@ -1141,6 +1141,76 @@ case_poll_temp_file_survives_the_prune_while_the_poll_lives() {
 	[ -e "$CACHE/$tmp" ] && pass || fail "a live poll's temp file was pruned"
 	: >"$CASE_DIR/release"
 	wait_for_poll
+}
+
+# --- cases: poll gate -------------------------------------------------------
+case_poll_gate_session_payload_replaces_the_poll() {
+	local reset
+	reset=$(($(now) + 3600))
+	stub_usage 12 "$(iso "$reset")" 34 "$(iso "$reset")"
+	run_polling_sl "$(api_payload 5000 41 "$reset")"
+	sleep 1
+	assert_eq "a payload with fresh usage needs no poll" 0 "$(calls)"
+	assert_contains "the payload's usage is shown" "$(plain_line 2)" " 41%"
+	assert_empty_stderr "payload-first usage"
+}
+
+case_poll_gate_a_fresh_reading_suppresses_the_poll() {
+	local t reset
+	t=$(now)
+	reset=$((t + 3600))
+	write_stamped_snapshot sess-other $((t - 20)) 5000 41 "$reset"
+	stub_usage 12 "$(iso "$reset")" 34 "$(iso "$reset")"
+	run_polling_sl "$(payload)"
+	sleep 1
+	assert_eq "a reading 20 s old suppresses the poll" 0 "$(calls)"
+	assert_eq "a suppressed poll records no attempt" "" "$(cat "$CACHE/.usage-poll.state" 2>/dev/null)"
+}
+
+case_poll_gate_stale_readings_do_not_suppress_the_poll() {
+	local t reset seed
+	for seed in aged zero future unstamped; do
+		fresh_sandbox
+		t=$(now)
+		reset=$((t + 3600))
+		case "$seed" in
+		aged) write_stamped_snapshot sess-other $((t - 90)) 5000 41 "$reset" ;;
+		zero) write_stamped_snapshot sess-other 0 5000 41 "$reset" ;;
+		future) write_stamped_snapshot sess-other $((t + 3600)) 5000 41 "$reset" ;;
+		unstamped) write_snapshot sess-other 41 "$reset" ;;
+		esac
+		stub_usage 12 "$(iso "$reset")" 34 "$(iso "$reset")"
+		run_polling_sl "$(payload)"
+		wait_for_poll
+		assert_eq "a $seed reading does not suppress the poll" 1 "$(calls)"
+	done
+}
+
+case_poll_gate_a_fresh_poll_result_suppresses_the_next_attempt() {
+	local t
+	t=$(now)
+	stub_usage 12 "$(iso "$((t + 3600))")" 34 "$(iso "$((t + 86400))")"
+	run_polling_sl "$(payload)"
+	wait_for_poll
+	assert_eq "the first run polls" 1 "$(calls)"
+	rm "$CACHE/.usage-poll.state" # as if the interval had passed
+	run_polling_sl "$(payload)"
+	sleep 1
+	assert_eq "the poll result just written counts as a fresh reading" 1 "$(calls)"
+}
+
+case_poll_gate_follows_the_interval() {
+	local t reset
+	t=$(now)
+	reset=$((t + 3600))
+	write_stamped_snapshot sess-other $((t - 90)) 5000 41 "$reset"
+	stub_usage 12 "$(iso "$reset")" 34 "$(iso "$reset")"
+	POLL_INTERVAL=120 run_sl "$(payload)"
+	sleep 1
+	assert_eq "a reading 90 s old is fresh at a 120 s interval" 0 "$(calls)"
+	run_polling_sl "$(payload)"
+	wait_for_poll
+	assert_eq "the same reading is stale at a 60 s interval" 1 "$(calls)"
 }
 
 # --- cases: runner ----------------------------------------------------------

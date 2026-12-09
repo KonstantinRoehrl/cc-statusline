@@ -91,7 +91,8 @@ limits_prune() {
      return 0
 }
 
-# Refreshes the account usage snapshot for a later run; this one does not wait. The poll gets its own
+# Refreshes the account usage snapshot for a later run, only when no cached reading is fresh; this one
+# does not wait. The poll gets its own
 # process group, so that Claude Code cancelling a statusline run does not kill it. The group's redirect
 # is needed too: under `set -m` the forked child can complain about setpgid before its own applies.
 limits_poll() {
