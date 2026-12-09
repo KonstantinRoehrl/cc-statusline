@@ -788,8 +788,7 @@ iso() { # $1 epoch -> JSON timestamp in the poll's format, 200 ms short of that 
 calls() { if [ -f "$CASE_DIR/calls" ]; then wc -l <"$CASE_DIR/calls" | tr -d ' '; else echo 0; fi; }
 
 wait_for_poll() { # blocks until the fake claude has been called and the poll has released its lock
-	local i
-	for i in $(seq 1 100); do
+	for _ in $(seq 1 100); do
 		[ -f "$CASE_DIR/calls" ] && [ ! -d "$CACHE/.usage-poll.lock" ] && return 0
 		sleep 0.1
 	done
@@ -1002,7 +1001,7 @@ case_poll_hung_source_is_killed() {
 }
 
 case_poll_survives_a_cancelled_statusline_run() {
-	local group i
+	local group
 	stub_usage 12 "$(iso "$(($(now) + 3600))")" 34 "$(iso "$(($(now) + 86400))")"
 	stub_claude "cat >/dev/null; sleep 1; cat '$CASE_DIR/response'"
 	set -m # the run gets a process group of its own, which is what gets killed on cancellation
@@ -1010,7 +1009,7 @@ case_poll_survives_a_cancelled_statusline_run() {
 	group=$!
 	set +m
 	wait "$group"
-	for i in $(seq 1 50); do
+	for _ in $(seq 1 50); do
 		[ -f "$CASE_DIR/calls" ] && break
 		sleep 0.1
 	done
@@ -1020,10 +1019,10 @@ case_poll_survives_a_cancelled_statusline_run() {
 }
 
 case_poll_concurrent_runs_start_one() {
-	local i shared
+	local shared
 	stub_claude 'cat >/dev/null; sleep 1'
 	shared="$(payload)"
-	for i in 1 2 3 4 5; do
+	for _ in 1 2 3 4 5; do
 		(run_polling_sl "$shared") &
 	done
 	wait
@@ -1078,6 +1077,70 @@ case_poll_can_be_turned_off() {
 	run_sl "$(payload)"
 	sleep 1
 	assert_eq "interval 0 never calls the source" 0 "$(calls)"
+}
+
+# --- cases: cache temp files ------------------------------------------------
+case_limits_terminated_run_leaves_no_temp_file() {
+	local pid
+	printf '%s\n' '#!/bin/sh' ": >'$CASE_DIR/mv-started'" 'sleep 30' >"$CASE_DIR/bin/mv"
+	chmod +x "$CASE_DIR/bin/mv"
+	limits_payload 30 "$(($(now) + 3600))" >"$CASE_DIR/payload"
+	{
+		set -m
+		env -u CLAUDE_CONFIG_DIR PATH="$CASE_DIR/bin:$GUARD_BIN:$PATH" HOME="$HOME_DIR" CC_STATUSLINE_CACHE_DIR="$CACHE" \
+			CC_STATUSLINE_USAGE_INTERVAL=0 "$SCRIPT" <"$CASE_DIR/payload" >/dev/null 2>"$CASE_DIR/stderr" &
+		pid=$!
+		set +m
+	} 2>/dev/null
+	for _ in $(seq 1 100); do
+		[ -e "$CASE_DIR/mv-started" ] && break
+		sleep 0.1
+	done
+	[ -e "$CASE_DIR/mv-started" ] && pass || fail "the run never reached the move"
+	kill -TERM -- "-$pid" 2>/dev/null
+	wait "$pid" 2>/dev/null
+	assert_eq "a terminated run leaves nothing in the cache" "" "$(ls -A "$CACHE")"
+	assert_eq "a terminated run prints nothing on stderr" "" "$(cat "$CASE_DIR/stderr")"
+}
+
+case_limits_prunes_stale_temp_files_only() {
+	local reset
+	reset=$(($(now) + 3600))
+	: >"$CACHE/.limits.stale0"
+	: >"$CACHE/.limits.fresh0"
+	write_snapshot sess-week 50 "$reset"
+	age_snapshot "$CACHE/.limits.stale0" 660
+	age_snapshot "$CACHE/.limits.fresh0" 540
+	age_snapshot "$CACHE/sess-week.limits.json" $((7 * 86400))
+	run_sl "$(limits_payload 7 "$reset")"
+	[ ! -e "$CACHE/.limits.stale0" ] && pass || fail "a temp file 11 minutes old was kept"
+	[ -e "$CACHE/.limits.fresh0" ] && pass || fail "a temp file 9 minutes old was pruned"
+	[ -e "$CACHE/sess-week.limits.json" ] && pass || fail "a snapshot 7 days old was pruned"
+}
+
+case_poll_temp_file_survives_the_prune_while_the_poll_lives() {
+	local f tmp=""
+	stub_claude_held
+	POLL_TIMEOUT=600 run_polling_sl "$(payload)"
+	for _ in $(seq 1 50); do
+		[ -f "$CASE_DIR/calls" ] && break
+		sleep 0.1
+	done
+	for f in "$CACHE"/.limits.*; do
+		[ -e "$f" ] && tmp="${f##*/}"
+		break
+	done
+	if [ -z "$tmp" ]; then
+		fail "the poll has no temp file while claude runs"
+		: >"$CASE_DIR/release"
+		return
+	fi
+	age_snapshot "$CACHE/$tmp" 1200
+	sleep 2 # one beat of the poll's heartbeat
+	run_sl "$(limits_payload 7 "$(($(now) + 3600))")"
+	[ -e "$CACHE/$tmp" ] && pass || fail "a live poll's temp file was pruned"
+	: >"$CASE_DIR/release"
+	wait_for_poll
 }
 
 # --- cases: runner ----------------------------------------------------------

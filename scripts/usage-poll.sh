@@ -81,9 +81,10 @@ ask_claude() {
 			kill -9 "$CHILD"
 			break
 		fi
-		# Keeps a live poll's lock from looking abandoned, however long TIMEOUT is.
+		# Keeps a live poll's lock from looking abandoned, and its temp file from being pruned as
+		# one an interrupted run left behind, however long TIMEOUT is.
 		if [ "$SECONDS" -ne "$beat" ]; then
-			touch -c "$LOCK"
+			touch -c "$LOCK" "$TMP"
 			beat=$SECONDS
 		fi
 		sleep 0.2

@@ -18,6 +18,10 @@ NOW="$(date +%s)"
 { printf '%s' "$JSON" >"$HOME/.claude/statusline-last-payload.json"; } 2>/dev/null || true
 # Per-session rate-limit snapshots shared between concurrently running sessions (see limits_merge).
 CACHE_DIR="${CC_STATUSLINE_CACHE_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/statusline-cache}"
+# Snapshots older than 8 days (the weekly window is 7) can no longer matter. A temp file belongs to
+# a write that takes milliseconds, or to the usage poll, whose heartbeat keeps its own fresh.
+LIMITS_SNAPSHOT_MAX_MIN=11520
+LIMITS_TMP_MAX_MIN=10
 
 # --- jq helper -------------------------------------------------------------
 j() { printf '%s' "$JSON" | jq -r "$1" 2>/dev/null; }
@@ -41,7 +45,7 @@ PAYLOAD_RECEIVED_AT="$NOW" # stands when no stamp can be computed
 # an unstamped snapshot. Claude Code drops a lapsed window from the payload; keeping it from the
 # previous snapshot stops the drop from counting as a new reading and still shows it as reset.
 limits_save() {
-     local sid file=/dev/null tmp at snapshot
+     local sid file=/dev/null at snapshot
      sid="$(j '.session_id // empty')"
      sid="${sid//[^A-Za-z0-9_-]/_}"
      [ -n "$sid" ] && file="$CACHE_DIR/$sid.limits.json"
@@ -67,15 +71,23 @@ limits_save() {
      [ -n "$sid" ] || return 0
      {
           mkdir -p "$CACHE_DIR" || return 0
-          tmp="$(mktemp "$CACHE_DIR/.limits.XXXXXX")" || return 0
-          if printf '%s\n' "$snapshot" >"$tmp"; then mv -f "$tmp" "$file"; else rm -f "$tmp"; fi
+          # The traps come first, so a signal right after mktemp cannot leak the file. The exit codes
+          # are the conventional 128 + signal number; exiting runs the EXIT trap.
+          LIMITS_TMP=""
+          trap 'rm -f "$LIMITS_TMP"' EXIT
+          trap 'exit 129' HUP
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          LIMITS_TMP="$(mktemp "$CACHE_DIR/.limits.XXXXXX")" || { trap - EXIT HUP INT TERM; return 0; }
+          if printf '%s\n' "$snapshot" >"$LIMITS_TMP"; then mv -f "$LIMITS_TMP" "$file"; else rm -f "$LIMITS_TMP"; fi
+          trap - EXIT HUP INT TERM
      } 2>/dev/null
      return 0
 }
 
-# Snapshots older than 8 days (11520 minutes; the weekly window is 7) can no longer matter.
 limits_prune() {
-     find "$CACHE_DIR" -maxdepth 1 -type f \( -name '*.limits.json' -o -name '.limits.*' \) -mmin +11520 -delete 2>/dev/null
+     find "$CACHE_DIR" -maxdepth 1 -type f -name '*.limits.json' -mmin +"$LIMITS_SNAPSHOT_MAX_MIN" -delete 2>/dev/null
+     find "$CACHE_DIR" -maxdepth 1 -type f -name '.limits.*' -mmin +"$LIMITS_TMP_MAX_MIN" -delete 2>/dev/null
      return 0
 }
 

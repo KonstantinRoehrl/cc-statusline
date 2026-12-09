@@ -114,7 +114,8 @@ most recently received reading (readings received in the same second resolve to 
 usage reset shows as soon as any of them receives a post-reset reading. Between two busy sessions the
 meter can dip briefly when a slower request reports late. While a window has reset and nothing has
 used the new one yet, the meter shows 0% with `--:--` (`--- --:--` for the weekly meter) as reset time
-until fresh data arrives. Snapshots older than 8 days are deleted;
+until fresh data arrives. Snapshots older than 8 days are deleted, and so is a temp file an
+interrupted run leaves behind once it is 10 minutes old;
 if the directory is unusable the statusline silently falls back to its own session's numbers.
 `~/.claude/statusline-last-payload.json` is a debugging aid only: nothing reads it back.
 
