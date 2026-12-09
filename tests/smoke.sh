@@ -113,7 +113,7 @@ assert_stamped_since() { # $1 name  $2 file stem  $3 epoch the received_at must 
 run_sl() { # $1 payload -> sets OUT (stdout), ERR (stderr)
 	local err_file="$CASE_DIR/stderr"
 	# Polling is off unless POLL_INTERVAL is set; set but empty leaves the script its default interval.
-	OUT="$(printf '%s' "$1" | env -u CLAUDE_CONFIG_DIR PATH="$CASE_DIR/bin:$GUARD_BIN:$PATH" HOME="$HOME_DIR" CC_STATUSLINE_CACHE_DIR="$CACHE" \
+	OUT="$(printf '%s' "$1" | env -u CLAUDE_CONFIG_DIR -u COLUMNS -u CC_STATUSLINE_MARGIN ${FIT_COLUMNS:+COLUMNS=$FIT_COLUMNS} ${FIT_MARGIN:+CC_STATUSLINE_MARGIN=$FIT_MARGIN} ${FIT_LC_ALL:+LC_ALL=$FIT_LC_ALL} PATH="$CASE_DIR/bin:$GUARD_BIN:$PATH" HOME="$HOME_DIR" CC_STATUSLINE_CACHE_DIR="$CACHE" \
 		CC_STATUSLINE_USAGE_INTERVAL="${POLL_INTERVAL-0}" CC_STATUSLINE_USAGE_TIMEOUT="${POLL_TIMEOUT:-30}" "$SCRIPT" 2>"$err_file")"
 	ERR="$(cat "$err_file")"
 }
@@ -788,8 +788,7 @@ iso() { # $1 epoch -> JSON timestamp in the poll's format, 200 ms short of that 
 calls() { if [ -f "$CASE_DIR/calls" ]; then wc -l <"$CASE_DIR/calls" | tr -d ' '; else echo 0; fi; }
 
 wait_for_poll() { # blocks until the fake claude has been called and the poll has released its lock
-	local i
-	for i in $(seq 1 100); do
+	for _ in $(seq 1 100); do
 		[ -f "$CASE_DIR/calls" ] && [ ! -d "$CACHE/.usage-poll.lock" ] && return 0
 		sleep 0.1
 	done
@@ -814,7 +813,7 @@ case_poll_result_beats_an_idle_payload() {
 	assert_contains "weekly shows the polled usage" "$(plain_line 3)" " 34%"
 	assert_eq "poll reset time is rounded to the second" "$reset" "$(snapshot_field account-usage .five_hour.resets_at)"
 	assert_stamped_since "poll result" account-usage "$t"
-	assert_eq "second run is inside the interval" 1 "$(calls)"
+	assert_eq "the fresh poll result and the interval both stop a second poll" 1 "$(calls)"
 	assert_empty_stderr "poll result"
 	assert_aligned "poll result"
 }
@@ -973,7 +972,7 @@ case_poll_failures_leave_the_payload() {
 		"cat >/dev/null; echo '$unavailable'" "cat >/dev/null; echo '$usable'; exit 1"; do
 		fresh_sandbox
 		stub_claude "$body"
-		live="$(limits_payload 41 "$(($(now) + 3600))")"
+		live="$(api_payload 0 41 "$(($(now) + 3600))")"
 		run_polling_sl "$live"
 		wait_for_poll
 		run_polling_sl "$live"
@@ -1002,7 +1001,7 @@ case_poll_hung_source_is_killed() {
 }
 
 case_poll_survives_a_cancelled_statusline_run() {
-	local group i
+	local group
 	stub_usage 12 "$(iso "$(($(now) + 3600))")" 34 "$(iso "$(($(now) + 86400))")"
 	stub_claude "cat >/dev/null; sleep 1; cat '$CASE_DIR/response'"
 	set -m # the run gets a process group of its own, which is what gets killed on cancellation
@@ -1010,7 +1009,7 @@ case_poll_survives_a_cancelled_statusline_run() {
 	group=$!
 	set +m
 	wait "$group"
-	for i in $(seq 1 50); do
+	for _ in $(seq 1 50); do
 		[ -f "$CASE_DIR/calls" ] && break
 		sleep 0.1
 	done
@@ -1020,10 +1019,10 @@ case_poll_survives_a_cancelled_statusline_run() {
 }
 
 case_poll_concurrent_runs_start_one() {
-	local i shared
+	local shared
 	stub_claude 'cat >/dev/null; sleep 1'
 	shared="$(payload)"
-	for i in 1 2 3 4 5; do
+	for _ in 1 2 3 4 5; do
 		(run_polling_sl "$shared") &
 	done
 	wait
@@ -1078,6 +1077,338 @@ case_poll_can_be_turned_off() {
 	run_sl "$(payload)"
 	sleep 1
 	assert_eq "interval 0 never calls the source" 0 "$(calls)"
+}
+
+# --- cases: cache temp files ------------------------------------------------
+case_limits_terminated_run_leaves_no_temp_file() {
+	local pid
+	printf '%s\n' '#!/bin/sh' ": >'$CASE_DIR/mv-started'" 'sleep 30' >"$CASE_DIR/bin/mv"
+	chmod +x "$CASE_DIR/bin/mv"
+	limits_payload 30 "$(($(now) + 3600))" >"$CASE_DIR/payload"
+	{
+		set -m
+		env -u CLAUDE_CONFIG_DIR PATH="$CASE_DIR/bin:$GUARD_BIN:$PATH" HOME="$HOME_DIR" CC_STATUSLINE_CACHE_DIR="$CACHE" \
+			CC_STATUSLINE_USAGE_INTERVAL=0 "$SCRIPT" <"$CASE_DIR/payload" >/dev/null 2>"$CASE_DIR/stderr" &
+		pid=$!
+		set +m
+	} 2>/dev/null
+	for _ in $(seq 1 100); do
+		[ -e "$CASE_DIR/mv-started" ] && break
+		sleep 0.1
+	done
+	[ -e "$CASE_DIR/mv-started" ] && pass || fail "the run never reached the move"
+	kill -TERM -- "-$pid" 2>/dev/null
+	wait "$pid" 2>/dev/null
+	assert_eq "a terminated run leaves nothing in the cache" "" "$(ls -A "$CACHE")"
+	assert_eq "a terminated run prints nothing on stderr" "" "$(cat "$CASE_DIR/stderr")"
+}
+
+case_limits_prunes_stale_temp_files_only() {
+	local reset
+	reset=$(($(now) + 3600))
+	: >"$CACHE/.limits.stale0"
+	: >"$CACHE/.limits.fresh0"
+	write_snapshot sess-week 50 "$reset"
+	age_snapshot "$CACHE/.limits.stale0" 660
+	age_snapshot "$CACHE/.limits.fresh0" 540
+	age_snapshot "$CACHE/sess-week.limits.json" $((7 * 86400))
+	run_sl "$(limits_payload 7 "$reset")"
+	[ ! -e "$CACHE/.limits.stale0" ] && pass || fail "a temp file 11 minutes old was kept"
+	[ -e "$CACHE/.limits.fresh0" ] && pass || fail "a temp file 9 minutes old was pruned"
+	[ -e "$CACHE/sess-week.limits.json" ] && pass || fail "a snapshot 7 days old was pruned"
+}
+
+case_poll_temp_file_survives_the_prune_while_the_poll_lives() {
+	local f tmp=""
+	stub_claude_held
+	POLL_TIMEOUT=600 run_polling_sl "$(payload)"
+	for _ in $(seq 1 50); do
+		[ -f "$CASE_DIR/calls" ] && break
+		sleep 0.1
+	done
+	for f in "$CACHE"/.limits.*; do
+		[ -e "$f" ] && tmp="${f##*/}"
+		break
+	done
+	if [ -z "$tmp" ]; then
+		fail "the poll has no temp file while claude runs"
+		: >"$CASE_DIR/release"
+		return
+	fi
+	age_snapshot "$CACHE/$tmp" 1200
+	sleep 2 # one beat of the poll's heartbeat
+	run_sl "$(limits_payload 7 "$(($(now) + 3600))")"
+	[ -e "$CACHE/$tmp" ] && pass || fail "a live poll's temp file was pruned"
+	: >"$CASE_DIR/release"
+	wait_for_poll
+}
+
+# --- cases: poll gate -------------------------------------------------------
+case_poll_gate_session_payload_replaces_the_poll() {
+	local reset
+	reset=$(($(now) + 3600))
+	stub_usage 12 "$(iso "$reset")" 34 "$(iso "$reset")"
+	run_polling_sl "$(api_payload 5000 41 "$reset")"
+	sleep 1
+	assert_eq "a payload with fresh usage needs no poll" 0 "$(calls)"
+	assert_contains "the payload's usage is shown" "$(plain_line 2)" " 41%"
+	assert_empty_stderr "payload-first usage"
+}
+
+case_poll_gate_a_fresh_reading_suppresses_the_poll() {
+	local t reset
+	t=$(now)
+	reset=$((t + 3600))
+	write_stamped_snapshot sess-other $((t - 20)) 5000 41 "$reset"
+	stub_usage 12 "$(iso "$reset")" 34 "$(iso "$reset")"
+	run_polling_sl "$(payload)"
+	sleep 1
+	assert_eq "a reading 20 s old suppresses the poll" 0 "$(calls)"
+	assert_eq "a suppressed poll records no attempt" "" "$(cat "$CACHE/.usage-poll.state" 2>/dev/null)"
+}
+
+case_poll_gate_stale_readings_do_not_suppress_the_poll() {
+	local t reset seed
+	for seed in aged zero future unstamped; do
+		fresh_sandbox
+		t=$(now)
+		reset=$((t + 3600))
+		case "$seed" in
+		aged) write_stamped_snapshot sess-other $((t - 90)) 5000 41 "$reset" ;;
+		zero) write_stamped_snapshot sess-other 0 5000 41 "$reset" ;;
+		future) write_stamped_snapshot sess-other $((t + 3600)) 5000 41 "$reset" ;;
+		unstamped) write_snapshot sess-other 41 "$reset" ;;
+		esac
+		stub_usage 12 "$(iso "$reset")" 34 "$(iso "$reset")"
+		run_polling_sl "$(payload)"
+		wait_for_poll
+		assert_eq "a $seed reading does not suppress the poll" 1 "$(calls)"
+	done
+}
+
+case_poll_gate_a_fresh_poll_result_suppresses_the_next_attempt() {
+	local t
+	t=$(now)
+	stub_usage 12 "$(iso "$((t + 3600))")" 34 "$(iso "$((t + 86400))")"
+	run_polling_sl "$(payload)"
+	wait_for_poll
+	assert_eq "the first run polls" 1 "$(calls)"
+	rm "$CACHE/.usage-poll.state" # as if the interval had passed
+	run_polling_sl "$(payload)"
+	sleep 1
+	assert_eq "the poll result just written counts as a fresh reading" 1 "$(calls)"
+}
+
+case_poll_gate_follows_the_interval() {
+	local t reset
+	t=$(now)
+	reset=$((t + 3600))
+	write_stamped_snapshot sess-other $((t - 90)) 5000 41 "$reset"
+	stub_usage 12 "$(iso "$reset")" 34 "$(iso "$reset")"
+	POLL_INTERVAL=120 run_sl "$(payload)"
+	sleep 1
+	assert_eq "a reading 90 s old is fresh at a 120 s interval" 0 "$(calls)"
+	run_polling_sl "$(payload)"
+	wait_for_poll
+	assert_eq "the same reading is stale at a 60 s interval" 1 "$(calls)"
+}
+
+# --- cases: terminal width --------------------------------------------------
+assert_le() { # $1 name  $2 maximum  $3 actual
+	if [ "$3" -le "$2" ]; then pass; else fail "$1: expected at most $2, got $3"; fi
+}
+assert_matches() { # $1 name  $2 text  $3 extended regular expression
+	if printf '%s' "$2" | grep -Eq "$3"; then pass; else fail "$1: [$2] does not match [$3]"; fi
+}
+assert_ladder() { # $1 name  $2 line  $3 ERE dropped later  $4 ERE dropped earlier -> the later item may only be gone once the earlier one is
+	if printf '%s' "$2" | grep -Eq "$3" || ! printf '%s' "$2" | grep -Eq "$4"; then pass; else fail "$1: [$2] lost $3 while still showing $4"; fi
+}
+
+widest() { # widest line of OUT in visible characters
+	printf '%s\n' "$OUT" | strip_ansi | jq -Rs 'split("\n") | map(length) | max'
+}
+
+fit_payload() { # [$1 rolling pct  $2 weekly pct] -> every cell filled; the default percentages raise both early-exhaustion warnings
+	local t repo
+	t=$(now)
+	repo="$CASE_DIR/a-rather-long-project-folder"
+	printf '%s\n' '#!/bin/sh' 'echo feat/a-very-long-branch-name-for-the-width-tests' >"$CASE_DIR/bin/git" # the statusline asks git for the branch
+	chmod +x "$CASE_DIR/bin/git"
+	limits_payload "${1:-95}" "$((t + 1800))" "${2:-80}" "$((t + 3 * 86400))" | jq -c --argjson exp "$((t + 240))" --arg cwd "$repo" '
+		.model.display_name = "Claude Fable" | .effort = {level: "xhigh"} | .fast_mode = true
+		| .workspace.current_dir = $cwd | .pr = {number: 1234, review_state: "approved"}
+		| .cost.total_cost_usd = 12.34 | .cost.total_api_duration_ms = 5000
+			| .cost.total_lines_added = 30 | .cost.total_lines_removed = 10
+		| .prompt_cache = {warm: true, expires_at: $exp, ttl: "5m"}'
+}
+
+dots_in_line() { plain_line "$1" | grep -o '●' | wc -l | tr -d ' '; } # $1 line number
+
+case_fit_unfitted_layouts_are_identical() {
+	local payload cols unfitted
+	payload="$(fit_payload)"
+	run_sl "$payload"
+	assert_four_lines "COLUMNS unset"
+	assert_empty_stderr "COLUMNS unset"
+	unfitted="$(printf '%s' "$OUT" | tr '0-9' '#')"
+	for cols in 200 abc 0 -5; do
+		FIT_COLUMNS="$cols" run_sl "$payload"
+		assert_eq "COLUMNS=$cols leaves the layout alone" "$unfitted" "$(printf '%s' "$OUT" | tr '0-9' '#')"
+	done
+}
+
+case_fit_80_columns_fits_and_keeps_the_essentials() {
+	FIT_COLUMNS=80 run_sl "$(fit_payload)"
+	assert_four_lines "80 columns"
+	assert_empty_stderr "80 columns"
+	assert_le "80 columns: widest line" 76 "$(widest)"
+	assert_contains "80 columns: ctx" "$(plain_line 2)" "ctx"
+	assert_contains "80 columns: rolling" "$(plain_line 2)" "rolling"
+	assert_contains "80 columns: cache" "$(plain_line 3)" "cache"
+	assert_contains "80 columns: PR number kept" "$(plain_line 1)" "#1234"
+	assert_aligned "80 columns"
+}
+
+case_fit_margin_can_be_changed() {
+	FIT_COLUMNS=80 FIT_MARGIN=0 run_sl "$(fit_payload)"
+	assert_le "margin 0: widest line" 80 "$(widest)"
+	if [ "$(widest)" -ge 77 ]; then pass; else fail "margin 0 did not use the extra columns: widest line is $(widest)"; fi
+	FIT_COLUMNS=80 FIT_MARGIN=10 run_sl "$(fit_payload)"
+	assert_le "margin 10: widest line" 70 "$(widest)"
+	assert_empty_stderr "margin 10"
+}
+
+case_fit_reductions_follow_the_ladder() {
+	local cols payload
+	payload="$(fit_payload)"
+	for cols in 120 100 90 84 80 76 72 68 66; do
+		FIT_COLUMNS="$cols" run_sl "$payload"
+		assert_empty_stderr "$cols columns"
+		assert_le "$cols columns: widest line" "$((cols - 4))" "$(widest)"
+		assert_ladder "$cols columns, rolling line" "$(plain_line 2)" '↻' '⚡'
+		assert_ladder "$cols columns, week line" "$(plain_line 3)" '% [A-Z][a-z]{2} [0-9]{2}:[0-9]{2}' '⚡'
+		assert_ladder "$cols columns, line 4" "$(plain_line 4)" 'tokens' '~\$'
+	done
+}
+
+case_fit_only_the_overflowing_line_gives_way() {
+	FIT_COLUMNS=80 run_sl "$(fit_payload 30 50)"
+	assert_le "calm meters, long branch: widest line" 76 "$(widest)"
+	assert_contains "the PR number is kept" "$(plain_line 1)" "#1234"
+	assert_contains "rolling keeps its reset clock" "$(plain_line 2)" "↻"
+	assert_matches "week keeps its reset clock" "$(plain_line 3)" '% [A-Z][a-z]{2} [0-9]{2}:[0-9]{2}'
+	assert_contains "the cost is kept" "$(plain_line 4)" "~\$12.34"
+	assert_contains "the tokens are kept" "$(plain_line 4)" "tokens"
+}
+
+case_fit_bars_shrink_only_after_everything_else() {
+	FIT_COLUMNS=66 run_sl "$(fit_payload)"
+	assert_eq "66 columns keep the 10-dot bars" 20 "$(dots_in_line 2)"
+	FIT_COLUMNS=62 run_sl "$(fit_payload)"
+	assert_four_lines "62 columns"
+	assert_le "62 columns: widest line" 58 "$(widest)"
+	assert_eq "62 columns shrink the bars to 5 dots" 10 "$(dots_in_line 2)"
+	assert_aligned "62 columns"
+	assert_empty_stderr "62 columns"
+}
+
+case_fit_pr_link_takes_no_room() {
+	local base linked plain
+	base="$(fit_payload)"
+	FIT_COLUMNS=80 run_sl "$base"
+	plain="$(printf '%s\n' "$OUT" | strip_ansi)"
+	FIT_COLUMNS=80 run_sl "$(printf '%s' "$base" | jq -c '.pr.url = "https://example.com/pull/1234"')"
+	linked="$(printf '%s\n' "$OUT" | strip_ansi)"
+	assert_contains "the PR link is in the output" "$OUT" "${ESC}]8;;https://example.com/pull/1234${BEL}"
+	assert_eq "a PR link leaves the visible layout as it was" "$plain" "$linked"
+}
+
+line_widths() { printf '%s\n' "$OUT" | strip_ansi | jq -Rs 'split("\n") | map(length) | join(" ")'; } # visible characters of every OUT line
+
+case_fit_width_is_the_same_in_every_locale() {
+	local cols payload utf8 c_widths utf8_widths c_dots utf8_dots
+	payload="$(fit_payload)"
+	utf8="$(utf8_locale)"
+	for cols in 60 70 76 80; do
+		FIT_LC_ALL=C FIT_COLUMNS="$cols" run_sl "$payload"
+		assert_empty_stderr "C locale, $cols columns"
+		assert_le "C locale, $cols columns: widest line" "$((cols - 4))" "$(widest)"
+		c_widths="$(line_widths)"
+		c_dots="$(dots_in_line 2)"
+		[ -n "$utf8" ] || continue
+		FIT_LC_ALL="$utf8" FIT_COLUMNS="$cols" run_sl "$payload"
+		assert_empty_stderr "$utf8, $cols columns"
+		utf8_widths="$(line_widths)"
+		utf8_dots="$(dots_in_line 2)"
+		assert_eq "$cols columns: line widths under C and $utf8" "$utf8_widths" "$c_widths"
+		assert_eq "$cols columns: meter dots under C and $utf8" "$utf8_dots" "$c_dots"
+	done
+	[ -n "$utf8" ] || echo "SKIP: no UTF-8 locale installed, so the C locale was not compared against one"
+}
+
+# --- cases: stacked layout --------------------------------------------------
+row_count() { printf '%s\n' "$OUT" | wc -l | tr -d ' '; }
+
+case_fit_40_columns_stacks_six_rows() {
+	FIT_COLUMNS=40 run_sl "$(fit_payload)"
+	assert_empty_stderr "40 columns"
+	assert_eq "40 columns: row count" 6 "$(row_count)"
+	assert_le "40 columns: widest row" 36 "$(widest)"
+	assert_matches "row 1 is ctx" "$(plain_line 1)" '^ctx '
+	assert_matches "row 2 is cache" "$(plain_line 2)" '^cache '
+	assert_matches "row 3 is rolling" "$(plain_line 3)" '^rolling '
+	assert_matches "row 4 is week" "$(plain_line 4)" '^week '
+	assert_contains "row 5 names the model" "$(plain_line 5)" "Claude"
+	assert_contains "row 6 shows the lines" "$(plain_line 6)" "+30 -10"
+}
+
+case_fit_stacked_rows_without_data_keep_their_place() {
+	FIT_COLUMNS=40 run_sl '{"model":{"display_name":"Claude"}}'
+	assert_empty_stderr "stacked, no data"
+	assert_eq "stacked, no data: row count" 6 "$(row_count)"
+	assert_matches "ctx without data" "$(plain_line 1)" '^ctx +n/a'
+	assert_matches "cache without data" "$(plain_line 2)" '^cache +n/a'
+	assert_matches "rolling without data" "$(plain_line 3)" '^rolling +n/a'
+	assert_matches "week without data" "$(plain_line 4)" '^week +n/a'
+	assert_contains "activity row" "$(plain_line 6)" "+0 -0"
+}
+
+case_fit_stacked_rows_start_from_their_full_content() {
+	FIT_COLUMNS=50 run_sl "$(fit_payload)"
+	assert_eq "50 columns: row count" 6 "$(row_count)"
+	assert_le "50 columns: widest row" 46 "$(widest)"
+	assert_contains "rolling keeps its clock" "$(plain_line 3)" "↻"
+	assert_contains "rolling keeps its warning" "$(plain_line 3)" "⚡"
+	assert_contains "week keeps its warning" "$(plain_line 4)" "⚡"
+}
+
+case_fit_stacked_meters_degrade_row_by_row() {
+	FIT_COLUMNS=30 run_sl "$(fit_payload)"
+	assert_eq "30 columns: row count" 6 "$(row_count)"
+	assert_le "30 columns: widest row" 26 "$(widest)"
+	assert_eq "30 columns keep the 10-dot bar" 10 "$(dots_in_line 1)"
+	assert_not_contains "30 columns drop the rolling clock" "$(plain_line 3)" "↻"
+	assert_contains "6th row keeps the lines" "$(plain_line 6)" "+30 -10"
+	FIT_COLUMNS=24 run_sl "$(fit_payload)"
+	assert_le "24 columns: widest row" 20 "$(widest)"
+	assert_eq "24 columns shrink the bar to 5 dots" 5 "$(dots_in_line 3)"
+	FIT_COLUMNS=20 run_sl "$(fit_payload)"
+	assert_le "20 columns: widest row" 16 "$(widest)"
+	assert_eq "20 columns drop the bar" 0 "$(dots_in_line 3)"
+	assert_matches "20 columns keep label and percentage" "$(plain_line 3)" '^rolling +95%'
+	assert_matches "week stays at 20 columns" "$(plain_line 4)" '^week +80%'
+	assert_empty_stderr "20 columns"
+}
+
+case_fit_stacked_long_names_still_fit() {
+	local payload
+	payload="$(fit_payload | jq -c '.model.display_name = "A-very-long-model-display-name-for-the-narrow-test"
+		| .workspace.current_dir = "/nonexistent/an-extremely-long-folder-name-that-cannot-possibly-fit-in-the-row"')"
+	FIT_COLUMNS=40 run_sl "$payload"
+	assert_empty_stderr "long names"
+	assert_eq "long names: row count" 6 "$(row_count)"
+	assert_le "long names: widest row" 36 "$(widest)"
+	assert_matches "the identity row ends in an ellipsis" "$(plain_line 5)" '…$'
 }
 
 # --- cases: runner ----------------------------------------------------------
